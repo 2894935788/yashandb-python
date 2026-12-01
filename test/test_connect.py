@@ -84,6 +84,66 @@ class TestCase(test_base.TestBaseCase):
             error = str(e)
             expectMsg = "not connected"
             self.assertEqual(error, expectMsg)
+
+    def _prepare_rollback_table(self, table):
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.usr, password=self.pwd)
+        try:
+            cursor = conn.cursor()
+            cursor.execute(f"drop table if exists {table}")
+            cursor.execute(f"create table {table}(id int)")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _count_rollback_rows(self, table):
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.usr, password=self.pwd)
+        try:
+            cursor = conn.cursor()
+            cursor.execute(f"select count(*) from {table}")
+            return cursor.fetchone()[0]
+        finally:
+            conn.close()
+
+    def _drop_rollback_table(self, table):
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.usr, password=self.pwd)
+        try:
+            conn.cursor().execute(f"drop table if exists {table}")
+        finally:
+            conn.close()
+
+    def test_close_with_rollback(self):
+        table = "t_close_with_rollback"
+        self._prepare_rollback_table(table)
+        try:
+            conn = yaspy.connect(
+                dsn=self.getDsn(), user=self.usr, password=self.pwd,
+                close_with_rollback=True,
+            )
+            self.assertTrue(conn.close_with_rollback)
+            conn.cursor().execute(f"insert into {table} values(1)")
+            conn.close()
+            self.assertEqual(0, self._count_rollback_rows(table))
+        finally:
+            self._drop_rollback_table(table)
+
+    def test_close_with_rollback_context_manager_and_default(self):
+        table = "t_close_rollback_context"
+        self._prepare_rollback_table(table)
+        try:
+            with yaspy.connect(
+                dsn=self.getDsn(), user=self.usr, password=self.pwd,
+                close_with_rollback=True,
+            ) as conn:
+                conn.cursor().execute(f"insert into {table} values(1)")
+            self.assertEqual(0, self._count_rollback_rows(table))
+
+            conn = yaspy.connect(dsn=self.getDsn(), user=self.usr, password=self.pwd)
+            self.assertFalse(conn.close_with_rollback)
+            conn.cursor().execute(f"insert into {table} values(2)")
+            conn.close()
+            self.assertEqual(1, self._count_rollback_rows(table))
+        finally:
+            self._drop_rollback_table(table)
   
 if __name__ == '__main__':
     test_base.run_test_cases()

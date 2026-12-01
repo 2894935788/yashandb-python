@@ -15,6 +15,8 @@ typedef struct {
     PyObject *dsn;
 
     bool autocommit;
+    bool closeWithRollback;
+    bool useNativeType;
     AnpNumberAs numberAs;
     /* Intrusive list of open cursors (not a Python ref; broken on close/free). */
     struct StAnpCursor *openCursors;

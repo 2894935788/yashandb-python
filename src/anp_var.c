@@ -297,6 +297,12 @@ YapiResult anpRegisteVarObject(PyObject* module)
     return YAPI_SUCCESS;
 }
 
+bool anpVarIsNativeNumericType(YapiType type)
+{
+    return (type >= YAPI_TYPE_TINYINT && type <= YAPI_TYPE_UBIGINT) ||
+           type == YAPI_TYPE_FLOAT || type == YAPI_TYPE_DOUBLE;
+}
+
 AnpVar* anpNewVar(AnpCursor* cursor, VarAssist *assist)
 {
     AnpVar* var = (AnpVar*) anchorPyTypeVar.tp_alloc(&anchorPyTypeVar, 0);
@@ -313,6 +319,12 @@ AnpVar* anpNewVar(AnpCursor* cursor, VarAssist *assist)
 
     YapiType type = assist->type;
     Py_ssize_t size = assist->size;
+
+    if (assist->bindIn && cursor->batchSize > 0 &&
+        cursor->connection->useNativeType && anpVarIsNativeNumericType(type)) {
+        type = YAPI_TYPE_NUMBER;
+        size = sizeof(YapiNumber);
+    }
 
     // for executemany, char/varchar allocated size is max
     if ((assist->numElements > 1) && assist->bindIn && (size <= CONVERT_TO_LOB_SIZE)) {
@@ -723,6 +735,58 @@ PyObject* anpVarGetSingleValue(YapiConnect* hConn, AnpVar* var, uint32_t pos)
 int anpBindVar(AnpVar* var, AnpCursor* cursor, PyObject* name, uint32_t pos)
 {
     const char *nameStr;
+    if (cursor->batchSize > 0 && cursor->connection->useNativeType &&
+        var->bindDir == YAPI_PARAM_INPUT && anpVarIsNativeNumericType(var->dbType)) {
+        if (var->elements < cursor->batchSize) {
+            PyErr_SetString(PyExc_ValueError, "input Var arraysize is smaller than batch size");
+            return -1;
+        }
+        VarAssist assist = {.numElements = cursor->batchSize, .size = sizeof(YapiNumber),
+                            .type = YAPI_TYPE_NUMBER, .isArray = false, .bindIn = true};
+        AnpVar *numberVar = anpNewVar(cursor, &assist);
+        if (numberVar == NULL) {
+            return -1;
+        }
+        if (cursor->numberBindVariables == NULL) {
+            cursor->numberBindVariables = PyList_New(0);
+        }
+        if (cursor->numberBindVariables == NULL ||
+            PyList_Append(cursor->numberBindVariables, (PyObject*)numberVar) < 0) {
+            Py_DECREF(numberVar);
+            return -1;
+        }
+        Py_DECREF(numberVar);
+        for (uint32_t i = 0; i < cursor->batchSize; i++) {
+            PyObject *value;
+            char *data = var->data + i * var->size;
+            if (var->indicator[i] == YAPI_NULL_DATA) {
+                value = Py_None;
+                Py_INCREF(value);
+            } else {
+                switch (var->dbType) {
+                    case YAPI_TYPE_TINYINT: value = PyLong_FromLong(*(int8_t*)data); break;
+                    case YAPI_TYPE_SMALLINT: value = PyLong_FromLong(*(int16_t*)data); break;
+                    case YAPI_TYPE_INTEGER: value = PyLong_FromLong(*(int32_t*)data); break;
+                    case YAPI_TYPE_BIGINT: value = PyLong_FromLongLong(*(int64_t*)data); break;
+                    case YAPI_TYPE_UTINYINT: value = PyLong_FromUnsignedLong(*(uint8_t*)data); break;
+                    case YAPI_TYPE_USMALLINT: value = PyLong_FromUnsignedLong(*(uint16_t*)data); break;
+                    case YAPI_TYPE_UINTEGER: value = PyLong_FromUnsignedLong(*(uint32_t*)data); break;
+                    case YAPI_TYPE_UBIGINT: value = PyLong_FromUnsignedLongLong(*(uint64_t*)data); break;
+                    case YAPI_TYPE_FLOAT: value = PyFloat_FromDouble(((float*)var->data)[i]); break;
+                    default: value = PyFloat_FromDouble(*(double*)data); break;
+                }
+            }
+            if (value == NULL) {
+                return -1;
+            }
+            int result = anpVarSetValue(cursor->connection->hConn, numberVar, i, value);
+            Py_DECREF(value);
+            if (result < 0) {
+                return -1;
+            }
+        }
+        var = numberVar;
+    }
     if (name) {
         if (!PyUnicode_Check(name)) {
             anpRaiseExceptionFromString(anpInterfaceErrorException, "the name of bind paramter is not string");
@@ -858,6 +922,13 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
             var->dbType = YAPI_TYPE_VARCHAR;
         }
         return 0;
+    }
+
+    if (var->connection->useNativeType && var->dbType == YAPI_TYPE_NUMBER &&
+        (PyBool_Check(value) || (!PyLong_Check(value) && !PyFloat_Check(value)))) {
+        anpRaiseExceptionFromString(anpNotSupportedException,
+            "NUMBER batch values must be int or float (or None)");
+        return -1;
     }
 
     if (PyBool_Check(value)) {
@@ -1032,17 +1103,32 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
             }
             if (yapiNumberFromText(bindStr, strlen(bindStr), NUMBER_FROM_INTEGER_STRING_FMT,
                                    NUMBER_FROM_INTEGER_STRING_FMT_STR_LEN, NULL, 0,
-                                   (YapiNumber*)(var->data + var->dataOffset)) != YAPI_SUCCESS) {
+                                   (YapiNumber*)(var->data + arrayPos * var->size)) != YAPI_SUCCESS) {
+                Py_DECREF(numberStr);
                 return anpRaiseAndReturnIntException();
             }
 
+            Py_DECREF(numberStr);
+
             var->indicator[arrayPos] = var->size;
-            var->dataOffset += var->size;
             return 0;
         } else if (var->dbType == YAPI_TYPE_BOOL) {
             bool* b = (bool *)var->data;
             b[arrayPos] = PyObject_IsTrue(value);
             var->indicator[arrayPos] = (int32_t)sizeof(bool);
+            return 0;
+        } else if (var->dbType == YAPI_TYPE_DOUBLE) {
+            // value is int but the column is bound as DOUBLE (first row float):
+            // coerce to double instead of writing an int64 bit pattern into the
+            // double slot.
+            double* dv = (double*)var->data;
+            dv[arrayPos] = PyLong_AsDouble(value);
+            var->indicator[arrayPos] = (int32_t)sizeof(double);
+            return 0;
+        } else if (var->dbType == YAPI_TYPE_FLOAT) {
+            float* fv = (float*)var->data;
+            fv[arrayPos] = (float)PyLong_AsDouble(value);
+            var->indicator[arrayPos] = (int32_t)sizeof(float);
             return 0;
         }
 
@@ -1089,6 +1175,25 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
           dv[arrayPos] = PyFloat_AsDouble(value);
           var->indicator[arrayPos] = (int32_t)sizeof(double);
           return 0;
+        }
+        if (var->dbType >= YAPI_TYPE_TINYINT && var->dbType <= YAPI_TYPE_UBIGINT) {
+            // value is float but the column is bound as an integer type: coerce
+            // to int64 instead of writing a 4-byte float into an 8-byte slot.
+            int64_t* iv = (int64_t*)var->data;
+            iv[arrayPos] = (int64_t)PyFloat_AsDouble(value);
+            var->indicator[arrayPos] = (int32_t)sizeof(int64_t);
+            return 0;
+        }
+        if (var->dbType == YAPI_TYPE_NUMBER) {
+            // Convert the float to a NUMBER via its binary representation; the
+            // integer-only text format used for int rows rejects a decimal point.
+            double raw = PyFloat_AsDouble(value);
+            if (yapiNumberFromReal(&raw, (uint32_t)sizeof(double),
+                                   (YapiNumber*)(var->data + arrayPos * var->size)) != YAPI_SUCCESS) {
+                return anpRaiseAndReturnIntException();
+            }
+            var->indicator[arrayPos] = var->size;
+            return 0;
         }
         float* fv = (float*)var->data;
         fv[arrayPos] = (float)PyFloat_AsDouble(value);

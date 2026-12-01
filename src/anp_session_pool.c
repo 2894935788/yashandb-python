@@ -39,12 +39,16 @@ static int anpSessionPoolInit(AnpSessionPool* pool, PyObject* args, PyObject* ke
 {
     const char * dsn, *user, *password;
     static char* kwlist[] = {"user", "password", "dsn", "min", "max", "increment",
-                             "getmode", "number_as", NULL};
+                             "getmode", "number_as", "close_with_rollback", "use_native_type", NULL};
     uint32_t min = 1, max = 4, increment = 1, mode = 1, get_mode = 1;
     PyObject *numberAsObj = NULL;
-    if (!PyArg_ParseTupleAndKeywords(args, keywordArgs, "sss|iiii$O", kwlist,
+    int closeWithRollback = 0;
+    PyObject *useNativeTypeObj = Py_False;
+    if (!PyArg_ParseTupleAndKeywords(args, keywordArgs, "sss|iiii$OpO!", kwlist,
                                      &user, &password, &dsn, &min, &max,
-                                     &increment, &get_mode, &numberAsObj)) {
+                                     &increment, &get_mode, &numberAsObj,
+                                     &closeWithRollback, &PyBool_Type,
+                                     &useNativeTypeObj)) {
         return -1;
     }
 
@@ -54,6 +58,8 @@ static int anpSessionPoolInit(AnpSessionPool* pool, PyObject* args, PyObject* ke
     }
 
     pool->numberAs = ANP_NUMBER_AS_DECIMAL;
+    pool->closeWithRollback = closeWithRollback != 0;
+    pool->useNativeType = useNativeTypeObj == Py_True;
     if (anpParseNumberAs(numberAsObj, &pool->numberAs) < 0) {
         return -1;
     }
@@ -124,6 +130,8 @@ static PyObject *anpConnectionGet(AnpSessionPool *pool, PyObject *args)
     }
     conn->hConnPool = pool->hConnPool;
     conn->numberAs = pool->numberAs;
+    conn->closeWithRollback = pool->closeWithRollback;
+    conn->useNativeType = pool->useNativeType;
     return (PyObject*)conn;
 }
 
@@ -144,6 +152,16 @@ static PyObject *anpConnectionRelease(AnpSessionPool *pool, PyObject* args, PyOb
 
     /* Same as connection.close: invalidate cursors before GiveBack. */
     anpConnectionInvalidateCursors(conn);
+
+    if (conn->closeWithRollback && !conn->autocommit) {
+        YapiResult rollbackResult;
+        Py_BEGIN_ALLOW_THREADS
+        rollbackResult = yapiRollback(conn->hConn);
+        Py_END_ALLOW_THREADS
+        if (rollbackResult != YAPI_SUCCESS) {
+            return anpRaiseAndReturnNullException();
+        }
+    }
 
     YapiResult res;
     Py_BEGIN_ALLOW_THREADS
@@ -180,6 +198,19 @@ static PyObject *anpSessionPoolGetNumberAs(AnpSessionPool *pool, void *unused)
     return PyUnicode_FromString(anpNumberAsToString(pool->numberAs));
 }
 
+static PyObject *anpSessionPoolGetCloseWithRollback(AnpSessionPool *pool, void *unused)
+{
+    if (pool->closeWithRollback) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject *anpSessionPoolGetUseNativeType(AnpSessionPool *pool, void *unused)
+{
+    return PyBool_FromLong(pool->useNativeType);
+}
+
 static PyMethodDef anpSessionPoolMethods[] = {
         { "close",    (PyCFunction) anpSessionPoolClose, METH_NOARGS },
         { "release",   (PyCFunction) anpConnectionRelease, METH_VARARGS | METH_KEYWORDS },
@@ -199,6 +230,8 @@ static PyMemberDef anpSessionPoolMembers[] = {
 
 static PyGetSetDef anpSessionPoolCalcMembers[] = {
     {"number_as", (getter) anpSessionPoolGetNumberAs, NULL, 0, 0},
+    {"close_with_rollback", (getter) anpSessionPoolGetCloseWithRollback, NULL, 0, 0},
+    {"use_native_type", (getter) anpSessionPoolGetUseNativeType, NULL, 0, 0},
     {NULL}
 };
 

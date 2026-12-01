@@ -45,6 +45,7 @@ YapiResult anpInitJson();
 YapiResult anpInitArray();
 
 bool   anpCheckVar(PyObject* object);
+bool   anpVarIsNativeNumericType(YapiType type);
 AnpVar*   anpNewVar(AnpCursor* cursor, VarAssist *assist);
 int       anpBindVar(AnpVar* var, AnpCursor* cursor, PyObject* name, uint32_t pos);
 PyObject* anpVarGetSingleValue(YapiConnect* hConn, AnpVar* var, uint32_t pos);

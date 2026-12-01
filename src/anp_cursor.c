@@ -337,6 +337,22 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
         bool needCreateVar = false;
         bool oldIsLob = anpVarIsLobType(oldVar);
         anpAdjustVarTypeSize(value, &bindCostSize, &bindType);
+        if (cursor->batchSize > 0 && cursor->connection->useNativeType &&
+            anpVarIsNativeNumericType(bindType)) {
+            bindType = YAPI_TYPE_NUMBER;
+            bindCostSize = sizeof(YapiNumber);
+            if (oldVar->dbType != bindType) {
+                /* Only NULL rows can be copied across different layouts. */
+                for (uint32_t j = 0; j < arrayPos; j++) {
+                    if (oldVar->indicator[j] != YAPI_NULL_DATA) {
+                        anpRaiseExceptionFromString(anpNotSupportedException,
+                            "cannot mix native numeric and non-numeric batch values");
+                        return YAPI_ERROR;
+                    }
+                }
+                needCreateVar = true;
+            }
+        }
         if (!oldIsLob && (bindCostSize > CONVERT_TO_LOB_SIZE)) {
             needCreateVar = true;
         }
@@ -979,6 +995,8 @@ static PyObject* anpCursorExecute(AnpCursor* cursor, PyObject* args, PyObject* k
     int16_t  numQueryColumns;
     int       status;
 
+    cursor->batchSize = 0;
+    Py_CLEAR(cursor->numberBindVariables);
     execArgs = NULL;
     if (!PyArg_ParseTuple(args, "O|O", &sqlStr, &execArgs)) {
         return NULL;
@@ -1235,6 +1253,8 @@ static PyObject* anpCursorExecuteMany(AnpCursor* cursor, PyObject* args, PyObjec
     int16_t  numQueryColumns;
     int       status;
 
+    cursor->batchSize = (uint32_t)PyList_GET_SIZE(execArgs);
+    Py_CLEAR(cursor->numberBindVariables);
     if (anpInternalPrepare(cursor, sqlStr, execArgs) < 0) {
         return NULL;
     }
@@ -1417,6 +1437,7 @@ static PyObject* anpCursorNext(AnpCursor * cursor)
 
 static void anpCursorFree(AnpCursor* cursor)
 {
+    Py_CLEAR(cursor->numberBindVariables);
     Py_CLEAR(cursor->fetchVariables);
     Py_CLEAR(cursor->bindVariables);
     if (cursor->connection != NULL) {

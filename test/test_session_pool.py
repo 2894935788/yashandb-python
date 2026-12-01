@@ -87,6 +87,47 @@ class TestCase(test_base.TestBaseCase):
         pool.release(conn8)
         pool.close()
 
+    def test_pool_release_with_rollback(self):
+        table = "t_pool_release_rollback"
+        setup_conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            setup_cursor = setup_conn.cursor()
+            setup_cursor.execute(f"drop table if exists {table}")
+            setup_cursor.execute(f"create table {table}(id int)")
+            setup_conn.commit()
+        finally:
+            setup_conn.close()
+
+        pool = yaspy.SessionPool(
+            dsn=self.getDsn(), user=self.user, password=self.passwd,
+            close_with_rollback=True,
+        )
+        try:
+            self.assertTrue(pool.close_with_rollback)
+            conn = pool.acquire()
+            self.assertTrue(conn.close_with_rollback)
+            conn.cursor().execute(f"insert into {table} values(1)")
+            pool.release(conn)
+
+            check_conn = yaspy.connect(
+                dsn=self.getDsn(), user=self.user, password=self.passwd
+            )
+            try:
+                cursor = check_conn.cursor()
+                cursor.execute(f"select count(*) from {table}")
+                self.assertEqual(0, cursor.fetchone()[0])
+            finally:
+                check_conn.close()
+        finally:
+            pool.close()
+            cleanup_conn = yaspy.connect(
+                dsn=self.getDsn(), user=self.user, password=self.passwd
+            )
+            try:
+                cleanup_conn.cursor().execute(f"drop table if exists {table}")
+            finally:
+                cleanup_conn.close()
+
     def test_multithread_conn_query(self):
         def query_worker(pool, i):
             with pool.acquire() as conn:

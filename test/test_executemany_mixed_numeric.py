@@ -1,0 +1,68 @@
+"""executemany 中 Python float/int 混合绑定的回归测试。"""
+
+from decimal import Decimal
+
+import test_base
+import yaspy
+
+
+class TestCase(test_base.TestBaseCase):
+    def setUp(self):
+        self.connection = yaspy.connect(
+            dsn=self.getDsn(), user=self.user, password=self.passwd,
+            use_native_type=True,
+        )
+        self.cursor = self.connection.cursor()
+
+    def _roundtrip(self, table, columns_sql, data):
+        try:
+            self.cursor.execute(f"drop table if exists {table}")
+            self.cursor.execute(f"create table {table}(id int, {columns_sql})")
+            placeholders = ",".join("?" for _ in data[0])
+            self.cursor.executemany(
+                f"insert into {table} values({placeholders})", data
+            )
+            self.cursor.execute(f"select * from {table} order by id")
+            return self.cursor.fetchall()
+        finally:
+            self.cursor.execute(f"drop table if exists {table}")
+
+    def test_executemany_float_then_int_into_number(self):
+        # 首行 float 决定绑定类型，后续 int 必须正确写入 NUMBER 缓冲区。
+        data = [
+            (1, 0.0, 0.0, 0.0),
+            (2, 100.0, 100.0, 100.0),
+            (3, 10, 15, 20),
+            (4, 100.0, 100.0, 100.0),
+        ]
+        rows = self._roundtrip(
+            "t_em_mixed_number",
+            "c1 number(8,0), c2 number(8,0), c3 number(8,0)",
+            data,
+        )
+        expected = [
+            (1, Decimal("0"), Decimal("0"), Decimal("0")),
+            (2, Decimal("100"), Decimal("100"), Decimal("100")),
+            (3, Decimal("10"), Decimal("15"), Decimal("20")),
+            (4, Decimal("100"), Decimal("100"), Decimal("100")),
+        ]
+        self.assertEqual(expected, rows)
+
+    def test_executemany_float_int_into_varchar_and_number(self):
+        # NUMBER 绑定到 VARCHAR 时不应将 DOUBLE 科学计数法写入文本列。
+        data = [(1, 10.0, 10.0), (2, 20, 20), (3, 30.0, 30.0)]
+        rows = self._roundtrip(
+            "t_em_mixed_varchar",
+            "text_value varchar(30), number_value number(8,0)",
+            data,
+        )
+        expected = [
+            (1, "10", Decimal("10")),
+            (2, "20", Decimal("20")),
+            (3, "30", Decimal("30")),
+        ]
+        self.assertEqual(expected, rows)
+
+
+if __name__ == "__main__":
+    test_base.run_test_cases()

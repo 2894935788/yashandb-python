@@ -62,6 +62,11 @@ static void anpFreeConnection(AnpConnection *conn)
 {
     if (conn->hConn != NULL) {
         anpConnectionInvalidateCursors(conn);
+        if (conn->closeWithRollback && !conn->autocommit) {
+            Py_BEGIN_ALLOW_THREADS
+            (void)yapiRollback(conn->hConn);
+            Py_END_ALLOW_THREADS
+        }
         if (conn->hConnPool != NULL) {
             Py_BEGIN_ALLOW_THREADS
             yapiConnectionGiveBack(conn->hConn);
@@ -146,17 +151,23 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
                              PyObject *keywordArgs)
 {
     PyObject *dsnObj, *userObj, *passwordObj, *numberAsObj;
+    int closeWithRollback = 0;
+    PyObject *useNativeTypeObj = Py_False;
     PyObject *beforePartObj, *afterPartObj;
-    static char* kwlist[] = {"dsn", "user", "password", "number_as", NULL};
+    static char* kwlist[] = {"dsn", "user", "password", "number_as",
+                             "close_with_rollback", "use_native_type", NULL};
     dsnObj = userObj = passwordObj = numberAsObj = NULL;
     beforePartObj = afterPartObj = NULL;
-    if (!PyArg_ParseTupleAndKeywords(args, keywordArgs, "O|OO$O", kwlist,
+    if (!PyArg_ParseTupleAndKeywords(args, keywordArgs, "O|OO$OpO!", kwlist,
                                      &dsnObj, &userObj, &passwordObj,
-                                     &numberAsObj)) {
+                                     &numberAsObj, &closeWithRollback,
+                                     &PyBool_Type, &useNativeTypeObj)) {
         return -1;
     }
 
     conn->numberAs = ANP_NUMBER_AS_DECIMAL;
+    conn->closeWithRollback = closeWithRollback != 0;
+    conn->useNativeType = useNativeTypeObj == Py_True;
     if (anpParseNumberAs(numberAsObj, &conn->numberAs) < 0) {
         return -1;
     }
@@ -227,6 +238,15 @@ static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
     if (conn->hConn != NULL) {
         /* Drop Python-owned stmts before GiveBack/Disconnect frees them again. */
         anpConnectionInvalidateCursors(conn);
+        if (conn->closeWithRollback && !conn->autocommit) {
+            YapiResult rollbackResult;
+            Py_BEGIN_ALLOW_THREADS
+            rollbackResult = yapiRollback(conn->hConn);
+            Py_END_ALLOW_THREADS
+            if (rollbackResult != YAPI_SUCCESS) {
+                return anpRaiseAndReturnNullException();
+            }
+        }
         if (conn->hConnPool != NULL) {
             Py_BEGIN_ALLOW_THREADS
             yapiConnectionGiveBack(conn->hConn);
@@ -356,6 +376,19 @@ static PyObject *anpGetNumberAs(AnpConnection *conn, void *unused)
     return PyUnicode_FromString(anpNumberAsToString(conn->numberAs));
 }
 
+static PyObject *anpGetCloseWithRollback(AnpConnection *conn, void *unused)
+{
+    if (conn->closeWithRollback) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject *anpGetUseNativeType(AnpConnection *conn, void *unused)
+{
+    return PyBool_FromLong(conn->useNativeType);
+}
+
 static PyObject *yaspyConnection_contextManagerEnter(AnpConnection *conn, PyObject* args)
 {
     if (!anpConnectionIsConnected(conn)) {
@@ -403,6 +436,8 @@ static PyMemberDef anpMembers[] = {
 static PyGetSetDef anpCalcMembers[] = {
     {"autocommit", (getter) anpGetAutoCommit, (setter)anpSetAutoCommit, 0, 0},
     {"number_as", (getter) anpGetNumberAs, NULL, 0, 0},
+    {"close_with_rollback", (getter) anpGetCloseWithRollback, NULL, 0, 0},
+    {"use_native_type", (getter) anpGetUseNativeType, NULL, 0, 0},
     {NULL}
 };
 

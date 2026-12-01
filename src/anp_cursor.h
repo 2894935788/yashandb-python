@@ -13,6 +13,9 @@ typedef struct StAnpCursor {
     struct StAnpCursor *nextCursor;
     // list of AnpVar's as bind parameters
     PyObject *bindVariables;
+    /* NUMBER copies of explicitly supplied native numeric input Vars. */
+    PyObject *numberBindVariables;
+    uint32_t batchSize;
     PyObject* fetchVariables;
     PyObject* statment;
 
