@@ -28,7 +28,7 @@ class TestCase(test_base.TestBaseCase):
             self.cursor.execute(f"drop table if exists {table}")
 
     def test_executemany_float_then_int_into_number(self):
-        # 首行 float 决定绑定类型，后续 int 必须正确写入 NUMBER 缓冲区。
+        # 开启开关后，混合的 float/int 都以 NUMBER 写入，不受行顺序影响。
         data = [
             (1, 0.0, 0.0, 0.0),
             (2, 100.0, 100.0, 100.0),

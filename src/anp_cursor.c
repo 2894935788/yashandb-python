@@ -344,11 +344,37 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
                             bindType == YAPI_TYPE_NUMBER;
         if (cursor->batchSize > 0 && !cursor->connection->useNativeType &&
             oldIsNumeric && newIsNumeric && oldVar->dbType != bindType) {
-            /* A batch column containing both integers and floats needs one
-             * representation that can preserve every value, regardless of row order. */
-            bindType = YAPI_TYPE_NUMBER;
-            bindCostSize = sizeof(YapiNumber);
-            reencodeNumericRows = oldVar->dbType != YAPI_TYPE_NUMBER;
+            /* Keep the legacy native binding for ordinary mixed int/float batches:
+             * DOUBLE is the common native representation, so float-to-VARCHAR
+             * keeps the old server conversion behavior. Use NUMBER if either
+             * value already requires NUMBER or an integer cannot be represented
+             * exactly as a double. */
+            bool needsNumber = oldVar->dbType == YAPI_TYPE_NUMBER || bindType == YAPI_TYPE_NUMBER;
+            if (!needsNumber && PyLong_Check(value)) {
+                int overflow = 0;
+                long long intValue = PyLong_AsLongLongAndOverflow(value, &overflow);
+                if (overflow) {
+                    needsNumber = true;
+                } else if (PyErr_Occurred()) {
+                    return YAPI_ERROR;
+                } else if (intValue < -9007199254740992LL || intValue > 9007199254740992LL) {
+                    needsNumber = true;
+                }
+            }
+            if (!needsNumber && oldVar->dbType == YAPI_TYPE_BIGINT) {
+                for (uint32_t j = 0; j < arrayPos; j++) {
+                    if (oldVar->indicator[j] != YAPI_NULL_DATA) {
+                        int64_t intValue = ((int64_t*)oldVar->data)[j];
+                        if (intValue < -9007199254740992LL || intValue > 9007199254740992LL) {
+                            needsNumber = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            bindType = needsNumber ? YAPI_TYPE_NUMBER : YAPI_TYPE_DOUBLE;
+            bindCostSize = needsNumber ? sizeof(YapiNumber) : sizeof(double);
+            reencodeNumericRows = oldVar->dbType != bindType;
             needCreateVar = reencodeNumericRows;
         }
         if (cursor->batchSize > 0 && cursor->connection->useNativeType &&
@@ -988,6 +1014,100 @@ static void resetBindAnpVars(AnpCursor* cursor)
 
 }
 
+static int anpCursorValidateBatchBindValue(PyObject *types, PyObject *key,
+                                            PyObject *value)
+{
+    int family = 0;  /* 1 = numeric, 2 = text */
+    if (value == Py_None || anpCheckVar(value)) {
+        return 0;
+    }
+    if (PyUnicode_Check(value)) {
+        family = 2;
+    } else if (!PyBool_Check(value) &&
+               (PyLong_Check(value) || PyFloat_Check(value) ||
+                (anpPyTypeDecimal != NULL &&
+                 PyObject_TypeCheck(value, anpPyTypeDecimal)))) {
+        family = 1;
+    }
+    if (family == 0) {
+        return 0;
+    }
+
+    PyObject *oldFamily = PyDict_GetItemWithError(types, key);
+    if (oldFamily != NULL) {
+        long oldValue = PyLong_AsLong(oldFamily);
+        if (oldValue < 0 && PyErr_Occurred()) {
+            return -1;
+        }
+        if (oldValue != family) {
+            anpRaiseExceptionFromString(anpNotSupportedException,
+                "cannot mix numeric and string values in one executemany bind column");
+            return -1;
+        }
+        return 0;
+    }
+    if (PyErr_Occurred()) {
+        return -1;
+    }
+
+    PyObject *familyObject = PyLong_FromLong(family);
+    if (familyObject == NULL) {
+        return -1;
+    }
+    int result = PyDict_SetItem(types, key, familyObject);
+    Py_DECREF(familyObject);
+    return result;
+}
+
+static int anpCursorValidateBatchBindTypes(PyObject *parameters)
+{
+    PyObject *types = PyDict_New();
+    if (types == NULL) {
+        return -1;
+    }
+
+    Py_ssize_t rowCount = PyList_GET_SIZE(parameters);
+    for (Py_ssize_t row = 0; row < rowCount; row++) {
+        PyObject *values = PyList_GET_ITEM(parameters, row);
+        if (PyDict_Check(values)) {
+            Py_ssize_t pos = 0;
+            PyObject *key, *value;
+            while (PyDict_Next(values, &pos, &key, &value)) {
+                if (anpCursorValidateBatchBindValue(types, key, value) < 0) {
+                    Py_DECREF(types);
+                    return -1;
+                }
+            }
+        } else if (PySequence_Check(values)) {
+            Py_ssize_t valueCount = PySequence_Size(values);
+            if (valueCount < 0) {
+                Py_DECREF(types);
+                return -1;
+            }
+            for (Py_ssize_t i = 0; i < valueCount; i++) {
+                PyObject *key = PyLong_FromSsize_t(i);
+                PyObject *value = PySequence_GetItem(values, i);
+                if (key == NULL || value == NULL) {
+                    Py_XDECREF(key);
+                    Py_XDECREF(value);
+                    Py_DECREF(types);
+                    return -1;
+                }
+                int result = anpCursorValidateBatchBindValue(types, key, value);
+                Py_DECREF(key);
+                Py_DECREF(value);
+                if (result < 0) {
+                    Py_DECREF(types);
+                    return -1;
+                }
+            }
+        }
+    }
+
+    Py_DECREF(types);
+    return 0;
+}
+
 static int anpInternalPrepare(AnpCursor* cursor, PyObject *sqlStr, PyObject* execArgs)
 {
     const char* sql = PyUnicode_AsUTF8(sqlStr);
@@ -1296,6 +1416,10 @@ static PyObject* anpCursorExecuteMany(AnpCursor* cursor, PyObject* args, PyObjec
     }
 
     if (!anpCursorIsOpen(cursor)) {
+        return NULL;
+    }
+
+    if (anpCursorValidateBatchBindTypes(execArgs) < 0) {
         return NULL;
     }
 

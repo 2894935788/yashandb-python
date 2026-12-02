@@ -39,6 +39,19 @@ class TestCase(test_base.TestBaseCase):
         with self._connect() as conn:
             self.assertIs(conn.use_native_type, False)
 
+    def test_false_mixed_numeric_batch_keeps_double_varchar_conversion(self):
+        values = [10.0, 20, 30.0, 19000101]
+        rows = [(i, value, value) for i, value in enumerate(values, 1)]
+        got = self._roundtrip(rows, use_native_type=False)
+        self.assertEqual(
+            [(i, Decimal(str(value))) for i, value in enumerate(values, 1)],
+            [(row[0], row[2]) for row in got],
+        )
+        for row, value in zip(got, values):
+            with self.subTest(value=value):
+                self.assertIn("E", row[1].upper())
+                self.assertEqual(Decimal(str(value)), Decimal(row[1]))
+
     def test_true_maps_int_and_float_in_both_orders(self):
         for values in ([10, 20.5, -30], [10.5, 20, -30.25]):
             with self.subTest(values=values):
@@ -305,6 +318,35 @@ class TestCase(test_base.TestBaseCase):
                 )
             finally:
                 cursor.execute(f"drop table if exists {table}")
+
+    def test_numeric_string_batch_mismatch_is_rejected_in_both_modes(self):
+        cases = (
+            [(1, 10.0), (2, "20")],
+            [(1, "10"), (2, 20.0)],
+            [(1, None), (2, 10.0), (3, "20")],
+        )
+        for enabled in (False, True):
+            for rows in cases:
+                with self.subTest(use_native_type=enabled, rows=rows):
+                    with self._connect(use_native_type=enabled) as conn:
+                        cursor = conn.cursor()
+                        table = "t_native_numeric_text_mismatch"
+                        cursor.execute(f"drop table if exists {table}")
+                        try:
+                            cursor.execute(
+                                f"create table {table}(id int, v varchar(80))"
+                            )
+                            with self.assertRaisesRegex(
+                                yaspy.NotSupportedError,
+                                "cannot mix numeric and string values",
+                            ):
+                                cursor.executemany(
+                                    f"insert into {table} values(?,?)", rows
+                                )
+                            cursor.execute(f"select count(*) from {table}")
+                            self.assertEqual(0, cursor.fetchone()[0])
+                        finally:
+                            cursor.execute(f"drop table if exists {table}")
 
     def test_option_validation(self):
         self.assertRaises(TypeError, self._connect, USE_NATIVE_TYPE=True)
