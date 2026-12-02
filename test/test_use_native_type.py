@@ -348,6 +348,66 @@ class TestCase(test_base.TestBaseCase):
                         finally:
                             cursor.execute(f"drop table if exists {table}")
 
+    def test_numeric_var_and_string_batch_mismatch_is_rejected_in_both_orders(self):
+        for enabled in (False, True):
+            for numeric_first in (True, False):
+                with self.subTest(use_native_type=enabled, numeric_first=numeric_first):
+                    with self._connect(use_native_type=enabled) as conn:
+                        cursor = conn.cursor()
+                        table = "t_native_var_string_mismatch"
+                        cursor.execute(f"drop table if exists {table}")
+                        try:
+                            cursor.execute(
+                                f"create table {table}(id int, v varchar(80))"
+                            )
+                            number_var = cursor.var(yaspy.DOUBLE, arraysize=2)
+                            number_var.setvalue(10.5, 0)
+                            if numeric_first:
+                                rows = [(1, number_var), (2, "twenty")]
+                            else:
+                                rows = [(1, "ten"), (2, number_var)]
+                            with self.assertRaisesRegex(
+                                yaspy.NotSupportedError,
+                                "cannot mix numeric and string values",
+                            ):
+                                cursor.executemany(
+                                    f"insert into {table} values(?,?)", rows
+                                )
+                            cursor.execute(f"select count(*) from {table}")
+                            self.assertEqual(0, cursor.fetchone()[0])
+                        finally:
+                            cursor.execute(f"drop table if exists {table}")
+
+    def test_string_var_and_numeric_batch_mismatch_is_rejected_in_both_orders(self):
+        for enabled in (False, True):
+            for string_first in (True, False):
+                with self.subTest(use_native_type=enabled, string_first=string_first):
+                    with self._connect(use_native_type=enabled) as conn:
+                        cursor = conn.cursor()
+                        table = "t_native_string_var_mismatch"
+                        cursor.execute(f"drop table if exists {table}")
+                        try:
+                            cursor.execute(
+                                f"create table {table}(id int, v varchar(80))"
+                            )
+                            string_var = cursor.var(yaspy.VARCHAR, size=20, arraysize=2)
+                            string_var.setvalue("ten", 0)
+                            if string_first:
+                                rows = [(1, string_var), (2, 20.5)]
+                            else:
+                                rows = [(1, 20.5), (2, string_var)]
+                            with self.assertRaisesRegex(
+                                yaspy.NotSupportedError,
+                                "cannot mix numeric and string values",
+                            ):
+                                cursor.executemany(
+                                    f"insert into {table} values(?,?)", rows
+                                )
+                            cursor.execute(f"select count(*) from {table}")
+                            self.assertEqual(0, cursor.fetchone()[0])
+                        finally:
+                            cursor.execute(f"drop table if exists {table}")
+
     def test_option_validation(self):
         self.assertRaises(TypeError, self._connect, USE_NATIVE_TYPE=True)
         self.assertRaises(

@@ -1018,10 +1018,21 @@ static int anpCursorValidateBatchBindValue(PyObject *types, PyObject *key,
                                             PyObject *value)
 {
     int family = 0;  /* 1 = numeric, 2 = text */
-    if (value == Py_None || anpCheckVar(value)) {
+    if (value == Py_None) {
         return 0;
     }
-    if (PyUnicode_Check(value)) {
+    if (anpCheckVar(value)) {
+        YapiType type = ((AnpVar*)value)->dbType;
+        if (anpVarIsNativeNumericType(type) || type == YAPI_TYPE_NUMBER ||
+            type == YAPI_TYPE_NUMBER_FLOAT) {
+            family = 1;
+        } else if (type == YAPI_TYPE_CHAR || type == YAPI_TYPE_VARCHAR ||
+                   type == YAPI_TYPE_NCHAR || type == YAPI_TYPE_NVARCHAR ||
+                   type == YAPI_TYPE_CLOB || type == YAPI_TYPE_NCLOB ||
+                   type == YAPI_TYPE_JSON) {
+            family = 2;
+        }
+    } else if (PyUnicode_Check(value)) {
         family = 2;
     } else if (!PyBool_Check(value) &&
                (PyLong_Check(value) || PyFloat_Check(value) ||
