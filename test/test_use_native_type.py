@@ -237,17 +237,13 @@ class TestCase(test_base.TestBaseCase):
             finally:
                 cursor.execute(f"drop table if exists {table}")
 
-    # 关闭开关时保留旧行为：窄整数 Var 的写入宽度与原生数组读取宽度不一致。
-    # 记录为预期失败，不能把数据损坏写成正常期望；修复后应移除装饰器。
-    @unittest.expectedFailure
+    # 显式窄整数 Var 的 Python 缓冲区使用 8 字节槽，批量绑定前需规范化布局。
     def test_disabled_tinyint_var_batch_layout(self):
         self._check_disabled_integer_var_batch(yaspy.BYTE, [-128, 0, 127])
 
-    @unittest.expectedFailure
     def test_disabled_smallint_var_batch_layout(self):
         self._check_disabled_integer_var_batch(yaspy.SHORT, [-32768, 0, 32767])
 
-    @unittest.expectedFailure
     def test_disabled_integer_var_batch_layout(self):
         self._check_disabled_integer_var_batch(yaspy.INTEGER, [-(2 ** 31), 0, 2 ** 31 - 1])
 

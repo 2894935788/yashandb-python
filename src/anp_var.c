@@ -735,8 +735,12 @@ PyObject* anpVarGetSingleValue(YapiConnect* hConn, AnpVar* var, uint32_t pos)
 int anpBindVar(AnpVar* var, AnpCursor* cursor, PyObject* name, uint32_t pos)
 {
     const char *nameStr;
-    if (cursor->batchSize > 0 && cursor->connection->useNativeType &&
-        var->bindDir == YAPI_PARAM_INPUT && anpVarIsNativeNumericType(var->dbType)) {
+    bool needsNativeNumberBuffer = cursor->connection->useNativeType &&
+                                   anpVarIsNativeNumericType(var->dbType);
+    bool needsPackedSmallIntegerBuffer = var->dbType >= YAPI_TYPE_TINYINT &&
+                                        var->dbType <= YAPI_TYPE_INTEGER;
+    if (cursor->batchSize > 0 && var->bindDir == YAPI_PARAM_INPUT &&
+        (needsNativeNumberBuffer || needsPackedSmallIntegerBuffer)) {
         if (var->elements < cursor->batchSize) {
             PyErr_SetString(PyExc_ValueError, "input Var arraysize is smaller than batch size");
             return -1;

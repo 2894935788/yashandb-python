@@ -63,6 +63,29 @@ class TestCase(test_base.TestBaseCase):
         ]
         self.assertEqual(expected, rows)
 
+    def test_default_executemany_integer_then_fractional_float(self):
+        # The default mode must not silently truncate a later float just because
+        # the first row selected an integer bind type.
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            cursor = conn.cursor()
+            table = "t_em_int_first_fraction"
+            try:
+                cursor.execute(f"drop table if exists {table}")
+                cursor.execute(f"create table {table}(id int, n number(8,2))")
+                cursor.executemany(
+                    f"insert into {table} values(?,?)", [(1, 10), (2, 20.9)]
+                )
+                conn.commit()
+                cursor.execute(f"select * from {table} order by id")
+                self.assertEqual(
+                    [(1, Decimal("10")), (2, Decimal("20.9"))], cursor.fetchall()
+                )
+            finally:
+                cursor.execute(f"drop table if exists {table}")
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     test_base.run_test_cases()

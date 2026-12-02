@@ -335,8 +335,22 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
         uint32_t bindCostSize;
         YapiType bindType;
         bool needCreateVar = false;
+        bool reencodeNumericRows = false;
         bool oldIsLob = anpVarIsLobType(oldVar);
         anpAdjustVarTypeSize(value, &bindCostSize, &bindType);
+        bool oldIsNumeric = anpVarIsNativeNumericType(oldVar->dbType) ||
+                            oldVar->dbType == YAPI_TYPE_NUMBER;
+        bool newIsNumeric = anpVarIsNativeNumericType(bindType) ||
+                            bindType == YAPI_TYPE_NUMBER;
+        if (cursor->batchSize > 0 && !cursor->connection->useNativeType &&
+            oldIsNumeric && newIsNumeric && oldVar->dbType != bindType) {
+            /* A batch column containing both integers and floats needs one
+             * representation that can preserve every value, regardless of row order. */
+            bindType = YAPI_TYPE_NUMBER;
+            bindCostSize = sizeof(YapiNumber);
+            reencodeNumericRows = oldVar->dbType != YAPI_TYPE_NUMBER;
+            needCreateVar = reencodeNumericRows;
+        }
         if (cursor->batchSize > 0 && cursor->connection->useNativeType &&
             anpVarIsNativeNumericType(bindType)) {
             bindType = YAPI_TYPE_NUMBER;
@@ -372,26 +386,61 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
             // uninitialized memory. This is hit when e.g. the first value of a
             // column is None: the var starts as dbType UNKNOWN/size 1, then the
             // next non-null value forces a rebuild here.
-            oldVar->size = bindCostSize;
-            oldVar->dbType = bindType;
             VarAssist assist = { .isArray = oldVar->isArray, .numElements = numElements,
-                .size = oldVar->size, .type = oldVar->dbType, .bindIn = true};
+                .size = bindCostSize, .type = bindType, .bindIn = true};
             *newVar = anpNewVar(cursor, &assist);
             if (!*newVar) {
                 return YAPI_ERROR;
             }
 
-            if (arrayPos > 0) {
+            if (reencodeNumericRows) {
+                for (uint32_t j = 0; j < arrayPos; j++) {
+                    if (oldVar->indicator[j] == YAPI_NULL_DATA) {
+                        (*newVar)->indicator[j] = YAPI_NULL_DATA;
+                        continue;
+                    }
+                    PyObject *previousValue = NULL;
+                    char *data = oldVar->data + j * oldVar->size;
+                    switch (oldVar->dbType) {
+                        case YAPI_TYPE_TINYINT: previousValue = PyLong_FromLong(*(int8_t*)data); break;
+                        case YAPI_TYPE_SMALLINT: previousValue = PyLong_FromLong(*(int16_t*)data); break;
+                        case YAPI_TYPE_INTEGER: previousValue = PyLong_FromLong(*(int32_t*)data); break;
+                        case YAPI_TYPE_BIGINT: previousValue = PyLong_FromLongLong(*(int64_t*)data); break;
+                        case YAPI_TYPE_UTINYINT: previousValue = PyLong_FromUnsignedLong(*(uint8_t*)data); break;
+                        case YAPI_TYPE_USMALLINT: previousValue = PyLong_FromUnsignedLong(*(uint16_t*)data); break;
+                        case YAPI_TYPE_UINTEGER: previousValue = PyLong_FromUnsignedLong(*(uint32_t*)data); break;
+                        case YAPI_TYPE_UBIGINT: previousValue = PyLong_FromUnsignedLongLong(*(uint64_t*)data); break;
+                        case YAPI_TYPE_FLOAT: previousValue = PyFloat_FromDouble(*(float*)data); break;
+                        case YAPI_TYPE_DOUBLE: previousValue = PyFloat_FromDouble(*(double*)data); break;
+                        case YAPI_TYPE_NUMBER:
+                            memcpy((*newVar)->data + j * (*newVar)->size, data, (*newVar)->size);
+                            (*newVar)->indicator[j] = oldVar->indicator[j];
+                            continue;
+                        default:
+                            anpRaiseExceptionFromString(anpNotSupportedException,
+                                "cannot promote a non-numeric batch value");
+                            return YAPI_ERROR;
+                    }
+                    if (previousValue == NULL) {
+                        return YAPI_ERROR;
+                    }
+                    int result = anpVarSetValue(cursor->connection->hConn, *newVar, j, previousValue);
+                    Py_DECREF(previousValue);
+                    if (result < 0) {
+                        return YAPI_ERROR;
+                    }
+                }
+            } else if (arrayPos > 0) {
                 memcpy((*newVar)->indicator, oldVar->indicator, (size_t)arrayPos * sizeof(int32_t));
             }
 
-            if (!anpVarIsLobType(*newVar)) {
+            if (!reencodeNumericRows && !anpVarIsLobType(*newVar)) {
                 // Same layout (non-LOB -> non-LOB): move the packed byte stream.
                 if (!oldIsLob && (oldVar->dataOffset > 0)) {
                     memcpy((*newVar)->data, oldVar->data, oldVar->dataOffset);
                     (*newVar)->dataOffset = oldVar->dataOffset;
                 }
-            } else if (!oldIsLob) {
+            } else if (!reencodeNumericRows && !oldIsLob) {
                 // char/varchar -> clob or binary -> blob rebuild: rewrite the
                 // already-bound rows into the new LOB var's fixed locator slots,
                 // otherwise those rows are lost across the type switch.
