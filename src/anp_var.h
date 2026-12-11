@@ -37,6 +37,7 @@ typedef struct StVarAssist
     YapiType type;
     bool isArray;
     bool bindIn;
+    bool isQueryColumn;
 } VarAssist;
 
 YapiResult anpRegisteVarObject(PyObject* module);

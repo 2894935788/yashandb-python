@@ -25,7 +25,12 @@ static void anpVarFree(AnpVar *var)
     if (var->data) {
         if (anpVarIsLobType(var)) {
             for (uint32_t i = 0; i < var->elements; i++) {
-                if (yapiLobDescFree(*(YapiLobLocator**)(var->data + i * sizeof(YapiLobLocator*)), var->transType) != YAPI_SUCCESS) {
+                YapiLobLocator* loc = *(YapiLobLocator**)(var->data + i * sizeof(YapiLobLocator*));
+                if (var->isLobTemporary && var->connection && var->connection->hConn && loc &&
+                    yapiLobFreeTemporary(var->connection->hConn, loc) != YAPI_SUCCESS) {
+                    (void)anpRaiseAndReturnIntException();
+                }
+                if (yapiLobDescFree(loc, var->transType) != YAPI_SUCCESS) {
                     (void)anpRaiseAndReturnNullException();
                 }
             }
@@ -164,7 +169,8 @@ static PyObject* yaspyVarFree(AnpVar* var)
         if (anpVarIsLobType(var)) {
             for (uint32_t i = 0; i < var->elements; i++) {
                 YapiLobLocator** loc = (YapiLobLocator**)(var->data + i * sizeof(YapiLobLocator*));
-                if (var->isLobTemporary && loc && yapiLobFreeTemporary(var->connection->hConn, *loc) != YAPI_SUCCESS) {
+                if (var->isLobTemporary && var->connection && var->connection->hConn && loc &&
+                    yapiLobFreeTemporary(var->connection->hConn, *loc) != YAPI_SUCCESS) {
                     (void)anpRaiseAndReturnIntException();
                 }
                 if (yapiLobDescFree(*loc, var->transType) != YAPI_SUCCESS) {
@@ -378,7 +384,7 @@ AnpVar* anpNewVar(AnpCursor* cursor, VarAssist *assist)
             if (yapiLobDescAlloc((YapiConnect*)var->connection->hConn, var->transType, (void**)&loc) != YAPI_SUCCESS) {
                 return (AnpVar*)anpRaiseAndReturnNullException();
             }
-            if (!cursor->fetchVariables) {
+            if (!assist->isQueryColumn) {
                 if (yapiLobCreateTemporary((YapiConnect*)var->connection->hConn, loc) != YAPI_SUCCESS) {
                     return (AnpVar*)anpRaiseAndReturnNullException();
                 }
@@ -445,6 +451,7 @@ static PyObject* anpGetLobData(YapiConnect* hConn, YapiType type, char* data)
 
     while (length > 0) {
         if (yapiLobRead(hConn, loc, &length, (uint8_t*)readBuf, LOB_BUFFER_SIZE) != YAPI_SUCCESS) {
+            Py_DECREF(byteArray);
             return anpRaiseAndReturnNullException();
         }
         uint64_t origSize = PyByteArray_Size(byteArray);
@@ -685,6 +692,9 @@ static PyObject *anpVarToPython(YapiConnect* hConn, AnpVar* var, uint32_t pos)
                 break;
             }
             var->typeData.lobCacheObj = anpGetLobData(hConn, type, (char*)*((YapiLobLocator**)data));
+            if (var->typeData.lobCacheObj == NULL) {
+                return NULL;
+            }
             Py_INCREF(var->typeData.lobCacheObj);
             result = var->typeData.lobCacheObj;
             break;
@@ -732,82 +742,145 @@ PyObject* anpVarGetSingleValue(YapiConnect* hConn, AnpVar* var, uint32_t pos)
     return anpVarToPython(hConn, var, pos);
 }
 
-int anpBindVar(AnpVar* var, AnpCursor* cursor, PyObject* name, uint32_t pos)
+// anpBindPrepareBatchNumberVar - repack a batch of native numeric rows into one
+// YAPI_TYPE_NUMBER var before binding.
+//
+// Why repack into NUMBER (two triggers):
+//   - When useNativeType is on and dbType is a native numeric type
+//     (TINYINT..UBIGINT/FLOAT/DOUBLE), a uniform 20-byte NUMBER layout avoids
+//     writing different widths (int 8B / float 4B) into one contiguous buffer,
+//     and avoids DOUBLE->VARCHAR re-encoding that would emit scientific notation.
+//   - Small integers (TINYINT..INTEGER) are likewise packed as NUMBER so every
+//     row is fixed-size and the server parses them uniformly as NUMBER.
+//
+// cursor->numberBindVariables keeps the repacked vars alive: each numberVar is
+// appended to this list and is owned by it (released together when the cursor is
+// freed in anpCursorFree). The returned pointer belongs to that list, not to the
+// caller.
+//
+// Returns: the var to bind (the original var when no repacking is needed, the
+// repacked numberVar otherwise); NULL on failure with an exception set.
+static AnpVar* anpBindPrepareBatchNumberVar(AnpCursor* cursor, AnpVar* var)
 {
-    const char *nameStr;
     bool needsNativeNumberBuffer = cursor->connection->useNativeType &&
                                    anpVarIsNativeNumericType(var->dbType);
     bool needsPackedSmallIntegerBuffer = var->dbType >= YAPI_TYPE_TINYINT &&
                                         var->dbType <= YAPI_TYPE_INTEGER;
-    if (cursor->batchSize > 0 && var->bindDir == YAPI_PARAM_INPUT &&
-        (needsNativeNumberBuffer || needsPackedSmallIntegerBuffer)) {
-        if (var->elements < cursor->batchSize) {
-            PyErr_SetString(PyExc_ValueError, "input Var arraysize is smaller than batch size");
-            return -1;
-        }
-        VarAssist assist = {.numElements = cursor->batchSize, .size = sizeof(YapiNumber),
-                            .type = YAPI_TYPE_NUMBER, .isArray = false, .bindIn = true};
-        AnpVar *numberVar = anpNewVar(cursor, &assist);
-        if (numberVar == NULL) {
-            return -1;
-        }
-        if (cursor->numberBindVariables == NULL) {
-            cursor->numberBindVariables = PyList_New(0);
-        }
-        if (cursor->numberBindVariables == NULL ||
-            PyList_Append(cursor->numberBindVariables, (PyObject*)numberVar) < 0) {
-            Py_DECREF(numberVar);
-            return -1;
-        }
+    if (!(cursor->batchSize > 0 && var->bindDir == YAPI_PARAM_INPUT &&
+          (needsNativeNumberBuffer || needsPackedSmallIntegerBuffer))) {
+        return var;
+    }
+    if (var->elements < cursor->batchSize) {
+        PyErr_SetString(PyExc_ValueError, "input Var arraysize is smaller than batch size");
+        return NULL;
+    }
+    VarAssist assist = {.numElements = cursor->batchSize, .size = sizeof(YapiNumber),
+                        .type = YAPI_TYPE_NUMBER, .isArray = false, .bindIn = true};
+    AnpVar *numberVar = anpNewVar(cursor, &assist);
+    if (numberVar == NULL) {
+        return NULL;
+    }
+    if (cursor->numberBindVariables == NULL) {
+        cursor->numberBindVariables = PyList_New(0);
+    }
+    if (cursor->numberBindVariables == NULL ||
+        PyList_Append(cursor->numberBindVariables, (PyObject*)numberVar) < 0) {
         Py_DECREF(numberVar);
-        for (uint32_t i = 0; i < cursor->batchSize; i++) {
-            PyObject *value;
-            char *data = var->data + i * var->size;
-            if (var->indicator[i] == YAPI_NULL_DATA) {
-                value = Py_None;
-                Py_INCREF(value);
-            } else {
-                switch (var->dbType) {
-                    case YAPI_TYPE_TINYINT: value = PyLong_FromLong(*(int8_t*)data); break;
-                    case YAPI_TYPE_SMALLINT: value = PyLong_FromLong(*(int16_t*)data); break;
-                    case YAPI_TYPE_INTEGER: value = PyLong_FromLong(*(int32_t*)data); break;
-                    case YAPI_TYPE_BIGINT: value = PyLong_FromLongLong(*(int64_t*)data); break;
-                    case YAPI_TYPE_UTINYINT: value = PyLong_FromUnsignedLong(*(uint8_t*)data); break;
-                    case YAPI_TYPE_USMALLINT: value = PyLong_FromUnsignedLong(*(uint16_t*)data); break;
-                    case YAPI_TYPE_UINTEGER: value = PyLong_FromUnsignedLong(*(uint32_t*)data); break;
-                    case YAPI_TYPE_UBIGINT: value = PyLong_FromUnsignedLongLong(*(uint64_t*)data); break;
-                    case YAPI_TYPE_FLOAT: value = PyFloat_FromDouble(((float*)var->data)[i]); break;
-                    default: value = PyFloat_FromDouble(*(double*)data); break;
-                }
-            }
-            if (value == NULL) {
-                return -1;
-            }
-            int result = anpVarSetValue(cursor->connection->hConn, numberVar, i, value);
-            Py_DECREF(value);
-            if (result < 0) {
-                return -1;
-            }
-        }
-        var = numberVar;
+        return NULL;
     }
-    if (name) {
-        if (!PyUnicode_Check(name)) {
-            anpRaiseExceptionFromString(anpInterfaceErrorException, "the name of bind paramter is not string");
-            return YAPI_ERROR;
+    Py_DECREF(numberVar);
+    for (uint32_t i = 0; i < cursor->batchSize; i++) {
+        PyObject *value;
+        char *data = var->data + i * var->size;
+        if (var->indicator[i] == YAPI_NULL_DATA) {
+            value = Py_None;
+            Py_INCREF(value);
+        } else {
+            switch (var->dbType) {
+                case YAPI_TYPE_TINYINT: value = PyLong_FromLong(*(int8_t*)data); break;
+                case YAPI_TYPE_SMALLINT: value = PyLong_FromLong(*(int16_t*)data); break;
+                case YAPI_TYPE_INTEGER: value = PyLong_FromLong(*(int32_t*)data); break;
+                case YAPI_TYPE_BIGINT: value = PyLong_FromLongLong(*(int64_t*)data); break;
+                case YAPI_TYPE_UTINYINT: value = PyLong_FromUnsignedLong(*(uint8_t*)data); break;
+                case YAPI_TYPE_USMALLINT: value = PyLong_FromUnsignedLong(*(uint16_t*)data); break;
+                case YAPI_TYPE_UINTEGER: value = PyLong_FromUnsignedLong(*(uint32_t*)data); break;
+                case YAPI_TYPE_UBIGINT: value = PyLong_FromUnsignedLongLong(*(uint64_t*)data); break;
+                case YAPI_TYPE_FLOAT: value = PyFloat_FromDouble(((float*)var->data)[i]); break;
+                default: value = PyFloat_FromDouble(*(double*)data); break;
+            }
         }
-        nameStr = PyUnicode_AsUTF8(name);
-        if (nameStr == NULL) {
-            anpRaiseExceptionFromString(anpInterfaceErrorException, "the name of bind paramter should not null");
-            return YAPI_ERROR;
+        if (value == NULL) {
+            return NULL;
+        }
+        int result = anpVarSetValue(cursor->connection->hConn, numberVar, i, value);
+        Py_DECREF(value);
+        if (result < 0) {
+            return NULL;
         }
     }
+    return numberVar;
+}
 
+// anpBindResolveParamName - resolve (and validate) the optional bind parameter
+// name.
+//
+// name may be NULL: positional binds (yapiBindParameter) carry no name, so the
+// caller passes NULL and this returns 0 without touching *nameStr. *nameStr is
+// written only when name is non-NULL, matching the caller's contract of reading
+// it only under the same condition.
+// When name is non-NULL it must be a unicode object; it is converted to UTF-8
+// and returned via *nameStr. On failure an InterfaceError is raised and -1 is
+// returned.
+static int anpBindResolveParamName(PyObject* name, const char** nameStr)
+{
+    if (name == NULL) {
+        return 0;
+    }
+    if (!PyUnicode_Check(name)) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "the name of bind paramter is not string");
+        return -1;
+    }
+    *nameStr = PyUnicode_AsUTF8(name);
+    if (*nameStr == NULL) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "the name of bind paramter should not null");
+        return -1;
+    }
+    return 0;
+}
+
+// anpBindComputeBindSize - compute the bindSize passed to yapiBindParameter
+// (and its ByName variant).
+//
+// Returns var->size for a single fixed-size element; returns -2 (variable-length
+// sentinel) for array binds (elements > 1) or when the packed write cursor has
+// advanced (dataOffset > 0), meaning the buffer is a variable-length packed byte
+// stream rather than one fixed-size element.
+// The -2 sentinel is a driver-side convention that is not documented at the C
+// level (yacapi/include/yacapi.h only defines YAPI_NULL_TERM_STR=-2 as the
+// null-terminated-string sentinel; bindSize is forwarded through yapiBindParameter
+// -> yapiCliBindParameter -> yacBindParameter into the native library without an
+// explicit doc). Keep it as the established in-repo convention.
+static int32_t anpBindComputeBindSize(AnpVar* var)
+{
     uint32_t bindSize = var->size;
     if ((var->elements > 1) && (anpVarIsLobType(var) || var->dataOffset > 0)) {
         bindSize = -2;
     }
+    return (int32_t)bindSize;
+}
 
+int anpBindVar(AnpVar* var, AnpCursor* cursor, PyObject* name, uint32_t pos)
+{
+    const char *nameStr;
+    AnpVar *boundVar = anpBindPrepareBatchNumberVar(cursor, var);
+    if (boundVar == NULL) {
+        return -1;
+    }
+    var = boundVar;
+    if (anpBindResolveParamName(name, &nameStr) < 0) {
+        return YAPI_ERROR;
+    }
+    int32_t bindSize = anpBindComputeBindSize(var);
     if (name) {
         if (yapiBindParameterByName(cursor->hStmt, (char*)nameStr, var->bindDir, var->dbType, var->data, bindSize,
                                     var->bufferSize, var->indicator) != YAPI_SUCCESS) {
@@ -892,14 +965,16 @@ static int anpVarSetPyDelta(AnpVar* var, uint32_t arrayPos, PyObject* value)
     return 0;
 }
 
-static const char* anpVarGetJsonStringAndSize(PyObject* value, Py_ssize_t* size)
+static PyObject* anpVarGetJsonStringAndSize(PyObject* value, Py_ssize_t* size)
 {
     PyObject* args = Py_BuildValue("(O)", value);
     if (!args) {
         anpRaiseExceptionFromString(anpProgrammingErrorException, "prepare json dumps args failed");
         return NULL;
     }
-    // this ref count should decreased by caller
+    // jsonStr is a new reference; ownership is transferred to the caller, who
+    // must Py_DECREF it after consuming the borrowed UTF-8 pointer (which stays
+    // valid as long as jsonStr is alive).
     PyObject* jsonStr = PyObject_CallObject((PyObject*)anpPyTypeJsonDumps, args);
     if (!jsonStr) {
         Py_DECREF(args);
@@ -915,11 +990,44 @@ static const char* anpVarGetJsonStringAndSize(PyObject* value, Py_ssize_t* size)
     }
     *size = enCodeStrSize;
     Py_DECREF(args);
-    return bindStr;
+    return jsonStr;
+}
+
+// F2 (VAR-009): reset a temporary LOB before writing so that repeated setvalue
+// overwrites instead of appends (yapiLobWrite appends). Only for temp LOBs.
+static int anpLobResetTemporary(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos)
+{
+    YapiLobLocator* loc;
+    if (!var->isLobTemporary || hConn == NULL) {
+        return 0;
+    }
+    loc = *(YapiLobLocator**)(var->data + arrayPos * sizeof(YapiLobLocator*));
+    if (loc == NULL) {
+        return 0;
+    }
+    // P2 (VAR-010): invalidate the getvalue cache so a subsequent getvalue
+    // re-reads the freshly written value instead of returning stale cache.
+    Py_CLEAR(var->typeData.lobCacheObj);
+    if (yapiLobFreeTemporary(hConn, loc) != YAPI_SUCCESS) {
+        // P3 (VAR-011): set a Python exception instead of bare -1 (SystemError)
+        return anpRaiseAndReturnIntException();
+    }
+    if (yapiLobCreateTemporary(hConn, loc) != YAPI_SUCCESS) {
+        return anpRaiseAndReturnIntException();
+    }
+    return 0;
 }
 
 int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject* value)
 {
+    // CAP-001: dataOffset is a packed write cursor over var->data. It must
+    // restart at element 0 for scalar vars and for the first row (arrayPos==0)
+    // of a new bind batch; within an array bind it keeps accumulating across
+    // arrayPos > 0. Resetting here is the single choke point for all 8
+    // dataOffset write sites (decimal/unicode/bytes/number-as-string/json).
+    if (arrayPos == 0) {
+        var->dataOffset = 0;
+    }
     if (value == Py_None){
         var->indicator[arrayPos] = YAPI_NULL_DATA;
         if (var->dbType == YAPI_TYPE_UNKNOWN) {
@@ -977,10 +1085,13 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
         }
 
         if (anpVarIsLobType(var)) {
+            if (anpLobResetTemporary(hConn, var, arrayPos) < 0) {
+                return -1;
+            }
             if (yapiLobWrite(hConn, *(YapiLobLocator**)(var->data + arrayPos * sizeof(YapiLobLocator*)), NULL,
                              (uint8_t*)bindStr,
                              (uint64_t)enCodeStrSize) != YAPI_SUCCESS) {
-                return -1;
+                return anpRaiseAndReturnIntException();
             }
             var->indicator[arrayPos] = (int32_t)enCodeStrSize;
         } else {
@@ -1007,9 +1118,12 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
 
     if (PyBytes_Check(value)) {
         if (anpVarIsLobType(var)) {
+             if (anpLobResetTemporary(hConn, var, arrayPos) < 0) {
+                 return -1;
+             }
              if (yapiLobWrite(hConn, *(YapiLobLocator**)(var->data + arrayPos * sizeof(YapiLobLocator*)), NULL,
                 (uint8_t*)PyBytes_AS_STRING(value), (int)PyBytes_GET_SIZE(value)) != YAPI_SUCCESS) {
-                return -1;
+                return anpRaiseAndReturnIntException();
              }
              var->indicator[arrayPos] = (int32_t)PyBytes_GET_SIZE(value);
              return 0;
@@ -1261,22 +1375,28 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
 
     if (PyList_Check(value) || PyDict_Check(value)) {
         Py_ssize_t enCodeStrSize = 0;
-        const char* bindStr = anpVarGetJsonStringAndSize(value, &enCodeStrSize);
-        if (bindStr == NULL) {
+        PyObject* jsonStr = anpVarGetJsonStringAndSize(value, &enCodeStrSize);
+        if (jsonStr == NULL) {
             return -1;
         }
+        const char* bindStr = PyUnicode_AsUTF8(jsonStr);
 
         if (anpVarIsLobType(var)) {
+            if (anpLobResetTemporary(hConn, var, arrayPos) < 0) {
+                return -1;
+            }
             if (yapiLobWrite(hConn, *(YapiLobLocator**)(var->data + arrayPos * sizeof(YapiLobLocator*)), NULL,
                              (uint8_t*)bindStr,
                              (uint64_t)enCodeStrSize) != YAPI_SUCCESS) {
-                return -1;
+                Py_DECREF(jsonStr);
+                return anpRaiseAndReturnIntException();
             }
             var->indicator[arrayPos] = (int32_t)enCodeStrSize;
         } else {
             uint32_t costSize = (uint32_t)(enCodeStrSize + 1);
             if (costSize > var->size) {
                 if (adjustAnpVarBuffSize(var, costSize) < 0) {
+                    Py_DECREF(jsonStr);
                     return -1;
                 }
             }
@@ -1286,6 +1406,7 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
             var->dataOffset += costSize;
             var->data[var->dataOffset - 1] = '\0';
         }
+        Py_DECREF(jsonStr);
         return 0;
     }
 
@@ -1318,13 +1439,17 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
         // Determine YapiVectorFormat based on array typecode
         YapiVectorFormat format;
         uint16_t dim = 0;
+        Py_ssize_t dimLen = PyObject_Length(value);
+        if (dimLen <= 0 || dimLen > 65535) {
+            anpRaiseExceptionFromString(anpProgrammingErrorException, "VECTOR dimension must be in [1, 65535]");
+            return -1;
+        }
+        dim = (uint16_t)dimLen;
         
         if (strcmp(typecode, "f") == 0) {  // float
             format = YAPI_VECTOR_FORMAT_FLOAT32;
-            dim = (uint16_t)PyObject_Length(value);
         } else if (strcmp(typecode, "d") == 0) {  // double
             format = YAPI_VECTOR_FORMAT_FLOAT64;
-            dim = (uint16_t)PyObject_Length(value);
         } else {
             anpRaiseExceptionFromString(anpNotSupportedException, "Unsupported array type for VECTOR");
             return -1;
@@ -1435,10 +1560,11 @@ int anpGetSize(PyObject * value)
 
     if (PyList_Check(value) || PyDict_Check(value)) {
         Py_ssize_t enCodeStrSize = 0;
-        const char* result = anpVarGetJsonStringAndSize(value, &enCodeStrSize);
-        if (!result) {
+        PyObject* jsonStr = anpVarGetJsonStringAndSize(value, &enCodeStrSize);
+        if (jsonStr == NULL) {
             return -1;
         }
+        Py_DECREF(jsonStr);
         return (int)(enCodeStrSize + 1);
     }
 

@@ -774,7 +774,7 @@ static int anpCursorPerformDefine(AnpCursor* cursor, uint32_t numQueryColumns)
         anpGetColumnSize(&queryInfo, &size, maxCharsetRatio);
 
         VarAssist assist = {.numElements = cursor->fetchArraySize, .type = queryInfo.type,
-            .size = size, .isArray = false, .bindIn = false};
+            .size = size, .isArray = false, .bindIn = false, .isQueryColumn = true};
         AnpVar* var = anpNewVar(cursor, &assist);
         if (var == NULL) {
             return -1;
@@ -796,43 +796,12 @@ static int anpCursorPerformDefine(AnpCursor* cursor, uint32_t numQueryColumns)
 
 static int anpTryReleaseLobLoc(AnpCursor* cursor)
 {
-    if (!cursor->bindVariables) {
-        return YAPI_SUCCESS;
-    }
-
-    AnpVar*  bindVar;
-    if (PyList_Check(cursor->bindVariables)) {
-        uint32_t bindNum = (uint32_t)PyList_GET_SIZE(cursor->bindVariables);
-        for (uint32_t i = 0; i < bindNum; i++) {
-            bindVar = (AnpVar*)PyList_GET_ITEM(cursor->bindVariables, i);
-            if (!anpVarIsLobType(bindVar)) {
-                continue;
-            }
-            for (uint32_t i = 0; i < bindVar->elements; i++) {
-                if (yapiLobFreeTemporary(cursor->connection->hConn,
-                                         *(YapiLobLocator**)(bindVar->data + i * sizeof(YapiLobLocator*))) !=
-                    YAPI_SUCCESS) {
-                    return anpRaiseAndReturnIntException();
-                }
-            }
-        }
-    } else if (PyDict_Check(cursor->bindVariables)) {
-        PyObject * key, *var;
-        Py_ssize_t pos = 0;
-        while (PyDict_Next(cursor->bindVariables, &pos, &key, &var)) {
-            bindVar = (AnpVar*)var;
-            if (!anpVarIsLobType(bindVar)) {
-                continue;
-            }
-            for (uint32_t i = 0; i < bindVar->elements; i++) {
-                if (yapiLobFreeTemporary(cursor->connection->hConn,
-                                         *(YapiLobLocator**)(bindVar->data + i * sizeof(YapiLobLocator*))) !=
-                    YAPI_SUCCESS) {
-                    return anpRaiseAndReturnIntException();
-                }
-            }
-        }
-    }
+    /* Temporary LOBs now live for the whole var lifecycle (released in
+     * anpVarFree / anpVar.free()). Do NOT free them here after execute/
+     * executemany - the bound var may still be read via getvalue(), and
+     * freeing the locator early leaves a dangling locator (use-after-free,
+     * VAR-005). */
+    (void)cursor;
     return 0;
 }
 
@@ -1349,34 +1318,80 @@ static PyObject* anpCursorCallProc(AnpCursor* cursor, PyObject* args)
         return NULL;
     }
 
-    uint32_t paramCnt = 0;
+    // CUR-004: whitelist the procedure name before embedding it in SQL.
+    for (const char* p = procName; *p != '\0'; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '.' || *p == '$' || *p == '#')) {
+            return anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "callproc procedure name contains invalid characters");
+        }
+    }
+
+    Py_ssize_t paramCount = 0;
     if (params) {
+        if (PyUnicode_Check(params) || PyBytes_Check(params)) {
+            // F2: a str/bytes is also a sequence; reject it explicitly so the
+            // caller gets ProgrammingError instead of a misleading server error.
+            return anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "callproc parameters must be a sequence, not a string");
+        }
         if (!PySequence_Check(params)) {
+            // CUR-001: fail with an exception instead of returning NULL silently
+            return anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "callproc parameters must be a sequence");
+        }
+        paramCount = PySequence_Size(params);
+        if (paramCount < 0) {
             return NULL;
         }
-        paramCnt = PySequence_Size(params);
     }
 
-    const char* sql_format = "begin %s(%s); end;";
-    char paramListStr[PROCEDURE_PARAM_LIST_BUFFER_SIZE] = "";
-    for (uint32_t i = 0; i < paramCnt; i++) {
-        if (i == 0) {
-            strcat(paramListStr, "?");
-            continue;
-        }
-        strcat(paramListStr, ",?");
+    // CUR-003: build "?,?,..." into an exactly sized heap buffer (no strcat overflow)
+    size_t plistLen = (paramCount == 0) ? 0 : (size_t)(1 + (paramCount - 1) * 2);
+    char* paramListStr = (char*)PyMem_Malloc(plistLen + 1);
+    if (paramListStr == NULL) {
+        return PyErr_NoMemory();
     }
+    char* w = paramListStr;
+    for (Py_ssize_t i = 0; i < paramCount; i++) {
+        if (i > 0) *w++ = ',';
+        *w++ = '?';
+    }
+    *w = '\0';
 
-    char sql[PROCEDURE_SQL_BUFFER_SIZE] = "";
-    sprintf(sql, sql_format, procName, paramListStr);
+    // CUR-004: build SQL with a precisely sized buffer + snprintf
+    size_t procLen = strlen(procName);
+    if (procLen > SIZE_MAX - 15 - plistLen) {
+        PyMem_Free(paramListStr);
+        return anpRaiseExceptionFromString(anpProgrammingErrorException, "callproc procedure name too long");
+    }
+    size_t needed = 14 + procLen + plistLen + 1;
+    char* sql = (char*)PyMem_Malloc(needed);
+    if (sql == NULL) {
+        PyMem_Free(paramListStr);
+        return PyErr_NoMemory();
+    }
+    int written = snprintf(sql, needed, "begin %s(%s); end;", procName, paramListStr);
+    PyMem_Free(paramListStr);
+    if (written < 0 || (size_t)written >= needed) {
+        PyMem_Free(sql);
+        return anpRaiseExceptionFromString(anpProgrammingErrorException, "callproc SQL too long");
+    }
 
     PyObject* argsTuple = PyTuple_New(2);
     if (!argsTuple) {
+        PyMem_Free(sql);
         return anpRaiseAndReturnNullException();
     }
-    PyTuple_SetItem(argsTuple, 0, PyUnicode_FromString(sql));
+    PyObject* unicode = PyUnicode_FromString(sql);
+    PyMem_Free(sql);
+    if (unicode == NULL) {
+        Py_DECREF(argsTuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(argsTuple, 0, unicode);
     Py_XINCREF(params);
-    PyTuple_SetItem(argsTuple, 1, params);
+    PyTuple_SET_ITEM(argsTuple, 1, params);
     if (!anpCursorExecute(cursor, argsTuple, NULL)) {
         Py_DECREF(argsTuple);
         return NULL;
@@ -1396,8 +1411,14 @@ static PyObject* anpCursorCallProc(AnpCursor* cursor, PyObject* args)
     for (uint32_t i = 0; i < size; i++) {
         bindVar = (AnpVar*)PyList_GET_ITEM(cursor->bindVariables, i);
         value = anpVarGetSingleValue(bindVar->connection->hConn, bindVar, 0);
+        // CUR-005: guard against a NULL value before appending
+        if (value == NULL) {
+            Py_DECREF(result);
+            return NULL;
+        }
         if (PyList_Append(result, value)) {
             Py_DECREF(value);
+            Py_DECREF(result);
             return NULL;
         }
         Py_DECREF(value);
@@ -1662,7 +1683,7 @@ static PyObject *yaspyCursor_contextManagerExit(AnpCursor *cursor,
 }
 
 static PyMethodDef anpMethods[] = {
-        {"callproc",     (PyCFunction) anpCursorCallProc,    METH_VARARGS  | METH_KEYWORDS },
+        {"callproc",     (PyCFunction) anpCursorCallProc,    METH_VARARGS  },
         {"close",        (PyCFunction) anpCursorClose,       METH_NOARGS},
         {"execute",      (PyCFunction) anpCursorExecute,     METH_VARARGS | METH_KEYWORDS},
         {"executemany",  (PyCFunction) anpCursorExecuteMany, METH_VARARGS | METH_KEYWORDS },
@@ -1670,7 +1691,7 @@ static PyMethodDef anpMethods[] = {
         {"fetchmany",    (PyCFunction) anpCursorFetchMany,   METH_VARARGS | METH_KEYWORDS },
         {"fetchall",     (PyCFunction) anpCursorFetchAll,    METH_NOARGS },
         {"nextset",      (PyCFunction) anpCursorNextSet,     METH_NOARGS},
-        {"setinputsizes", (PyCFunction) anpCursorSetInputSizes, METH_VARARGS | METH_KEYWORDS },
+        {"setinputsizes", (PyCFunction) anpCursorSetInputSizes, METH_VARARGS },
         {"setoutputsize", (PyCFunction) anpCursorSetOutputSize, METH_VARARGS },
         {"var",          (PyCFunction)yaspyCursorVar, METH_VARARGS | METH_KEYWORDS},
         { "__enter__",   (PyCFunction) yaspyCursor_contextManagerEnter, METH_NOARGS },
