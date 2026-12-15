@@ -71,6 +71,15 @@ class TestCase(test_base.TestBaseCase):
         self.assertIn("YAS-00123", str(e))
         self.assertIn("hello", str(e))
 
+    def test_err002_large_line_column_no_crash(self):
+        """ERR-002: str(_Error) with huge line/column must not overflow the stack."""
+        code = (
+            "s = str(yaspy._Error('m', 1, 2000000000, 2000000000))\n"
+            "assert '2000000000' in s and 'YAS-00001' in s\n"
+        )
+        r = self._run_subprocess(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 
 if __name__ == "__main__":

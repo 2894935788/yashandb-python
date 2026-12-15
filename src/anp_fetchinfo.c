@@ -317,12 +317,9 @@ anpFetchInfoLength(AnpFetchInfo *self)
 static PyObject *
 anpFetchInfoItem(AnpFetchInfo *self, Py_ssize_t i)
 {
-    // Handle negative indices
-    if (i < 0) {
-        i += 7;  // Convert negative index to positive
-    }
-    
-    // Check bounds
+    /* FETCH-002: CPython's sq_item slot already normalized negative indices
+     * once (i += length); a second i += 7 here made d[-8]/d[-14] wrap around.
+     * Only bounds-check now. */
     if (i < 0 || i >= 7) {
         PyErr_SetString(PyExc_IndexError, "index out of range");
         return NULL;

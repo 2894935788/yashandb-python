@@ -383,6 +383,31 @@ class TestCase(test_base.TestBaseCase):
             # If VECTOR type is not supported, skip the test
             self.skipTest("VECTOR type not supported: " + str(e))
 
+    def test_fetch002_negative_index_bounds(self):
+        """FETCH-002: out-of-range negative indices must raise IndexError."""
+        self.cursor.execute("select 1 as x from dual")
+        d = self.cursor.description[0]
+        self.assertEqual(d[0], d[-7])      # name
+        self.assertEqual(d[6], d[-1])      # null_ok (last item)
+        for idx in (7, -8, -14):
+            with self.assertRaises(IndexError):
+                d[idx]
+
+    def test_fetch001_nclob_precision_scale_none(self):
+        """FETCH-001: non-numeric NCLOB precision/scale must be None (not 127/62)."""
+        if not hasattr(self, "connection"):
+            self.skipTest("no connection")
+        cur = self.connection.cursor()
+        cur.execute("select cast('a' as nclob) as nc from dual")
+        d = cur.description[0]
+        self.assertIsNone(d.precision)
+        self.assertIsNone(d.scale)
+        # numeric still passes through
+        cur.execute("select cast(12.34 as number(10,2)) as n from dual")
+        d = cur.description[0]
+        self.assertEqual(d.precision, 10)
+        self.assertEqual(d.scale, 2)
+
 
 if __name__ == "__main__":
     test_base.run_test_cases()

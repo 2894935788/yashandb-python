@@ -1317,6 +1317,16 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
         return 0;
     }
 
+    /* VAR-028: a VECTOR var's data slot holds YapiVector* pointers; any
+     * non-array value (list/str/tuple/int/...) would fall through to a general
+     * branch that writes raw bytes there, and anpVarFree would re-read them as
+     * YapiVector* -> crash on del. Reject non-array values for VECTOR. */
+    if (var->dbType == YAPI_TYPE_VECTOR && !PyObject_TypeCheck(value, anpPyTypeArray)) {
+        anpRaiseExceptionFromString(anpProgrammingErrorException,
+                                    "VECTOR value must be array.array('f' or 'd')");
+        return -1;
+    }
+
     if (var->connection->useNativeType && var->dbType == YAPI_TYPE_NUMBER &&
         (PyBool_Check(value) ||
          (!PyLong_Check(value) && !PyFloat_Check(value) &&

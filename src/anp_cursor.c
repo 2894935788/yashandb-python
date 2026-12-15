@@ -171,8 +171,15 @@ static void anpCursorItemDescriptionSetRegularAttrs(PyObject* kwargs, YapiColumn
     PyDict_SetItemString(kwargs, "internal_size", internal_size_obj);
     Py_DECREF(internal_size_obj);
     
+    /* FETCH-001: precision/scale are only meaningful for numeric types; for
+     * non-numeric (NCLOB/VARCHAR/DATE/...) the driver-side desc carries stale
+     * values (e.g. NCLOB scale=127), so report None to match Oracle. */
+    bool isNumeric = (desc->type >= YAPI_TYPE_TINYINT && desc->type <= YAPI_TYPE_UBIGINT) ||
+                     desc->type == YAPI_TYPE_FLOAT || desc->type == YAPI_TYPE_DOUBLE ||
+                     desc->type == YAPI_TYPE_NUMBER || desc->type == YAPI_TYPE_NUMBER_FLOAT;
+    
     PyObject* precision_obj;
-    if (desc->precision != 255) {
+    if (isNumeric && desc->precision != 255) {
         precision_obj = PyLong_FromLong(desc->precision);
     } else {
         precision_obj = Py_None;
@@ -182,7 +189,7 @@ static void anpCursorItemDescriptionSetRegularAttrs(PyObject* kwargs, YapiColumn
     Py_DECREF(precision_obj);
     
     PyObject* scale_obj;
-    if (desc->scale != -128) {
+    if (isNumeric && desc->scale != -128) {
         scale_obj = PyLong_FromLong(desc->scale);
     } else {
         scale_obj = Py_None;
@@ -205,7 +212,7 @@ static void anpCursorItemDescriptionSetRegularAttrs(PyObject* kwargs, YapiColumn
 
 static PyObject* anpCursorItemDescription(AnpCursor* cursor, uint32_t pos)
 {
-    YapiColumnDesc desc;
+    YapiColumnDesc desc = {0};  /* FETCH-001: zero-init so unused fields are not garbage */
     if (yapiDescribeCol2(cursor->hStmt, pos, &desc) != YAPI_SUCCESS) {
         return NULL;
     }

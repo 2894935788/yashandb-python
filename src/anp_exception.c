@@ -66,18 +66,21 @@ static PyObject *anpErrorReduce(AnpError *error)
 
 static PyObject *anpErrorStr(AnpError *error)
 {
-    char errCodeMsg[30] = {0};
+    /* ERR-002: errCodeMsg was 30 bytes -> sprintf overflow for large uint32_t
+     * line/column (10 digits each). Use a 64-byte buffer + snprintf (truncation
+     * safe) + %u for the unsigned fields. */
+    char errCodeMsg[64] = {0};
     if (error->code > 0) {
         if (error->line > 0) {
-            sprintf(errCodeMsg, "[%d:%d]YAS-%05d ", error->line, error->column, error->code);
+            snprintf(errCodeMsg, sizeof(errCodeMsg), "[%u:%u]YAS-%05d ", error->line, error->column, error->code);
         } else {
-            sprintf(errCodeMsg, "YAS-%05d ", error->code);
+            snprintf(errCodeMsg, sizeof(errCodeMsg), "YAS-%05d ", error->code);
         }
     }
 
     PyObject *pyErrCodeMsg = PyUnicode_Decode(errCodeMsg, strlen(errCodeMsg), NULL, NULL);
     if (!pyErrCodeMsg) {
-        return NULL;  /* ERR-001: pyErrCodeMsg is NULL, must not Py_DECREF it */
+        return NULL;
     }
 
     PyObject *pyErrorMsg = PyUnicode_Concat(pyErrCodeMsg, error->message);
@@ -251,7 +254,9 @@ AnpError *anpExceptionNewFromInfo(YapiErrorInfo* info)
 
     error->sqlStat = PyUnicode_Decode(info->sqlState, strlen(info->sqlState), NULL, NULL);
     if (!error->sqlStat) {
-        Py_DECREF(error->sqlStat);
+        /* ERR-003: error->sqlStat is NULL here; never Py_DECREF(NULL). The
+         * error's tp_dealloc (anpErrorFree) will clear message + sqlStat. */
+        Py_DECREF(error);
         return NULL;
     }
 

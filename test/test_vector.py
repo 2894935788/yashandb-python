@@ -1395,6 +1395,29 @@ class TestCase(test_base.TestBaseCase):
             self.assertAlmostEqual(row[1][i], float_array[i], places=5)
             self.assertAlmostEqual(row[2][i], double_array[i], places=5)
 
+    def test_var028_vector_reject_non_array(self):
+        """VAR-028: VECTOR setvalue of list/str must raise ProgrammingError, not crash."""
+        cursor = self.connection.cursor()
+        v = cursor.var(yaspy.VECTOR)
+        try:
+            with self.assertRaises(yaspy.ProgrammingError):
+                v.setvalue([1.0, 2.0])
+            with self.assertRaises(yaspy.ProgrammingError):
+                v.setvalue("abc")
+            with self.assertRaises(yaspy.ProgrammingError):
+                v.setvalue((1.0, 2.0))
+        finally:
+            del v  # must not crash
+
+        # legal array path still works, and array-then-list overwrite is rejected
+        v2 = cursor.var(yaspy.VECTOR)
+        try:
+            v2.setvalue(array.array("f", [1.0, 2.0]))
+            with self.assertRaises(yaspy.ProgrammingError):
+                v2.setvalue([3.0, 4.0])
+        finally:
+            del v2
+
 
 if __name__ == "__main__":
     test_base.run_test_cases()
