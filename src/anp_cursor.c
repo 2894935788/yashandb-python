@@ -315,6 +315,33 @@ static PyObject* anpCursorGetDescription(AnpCursor* cursor, void* unused)
     return results;
 }
 
+/* CUR-009: classify a YapiType into one bind family, so cross-family mixing
+ * (numeric / text / binary / time) is rejected instead of silently corrupting
+ * the packed or fixed-slot buffer. 0 = unknown. */
+static int anpTypeFamilyOf(YapiType type)
+{
+    if (anpVarIsNativeNumericType(type) || type == YAPI_TYPE_NUMBER ||
+        type == YAPI_TYPE_NUMBER_FLOAT || type == YAPI_TYPE_BOOL ||
+        type == YAPI_TYPE_INTEGER || type == YAPI_TYPE_BIGINT) {
+        return 1;  /* numeric (bool is bound as int32 1/0) */
+    }
+    switch (type) {
+        case YAPI_TYPE_CHAR: case YAPI_TYPE_VARCHAR:
+        case YAPI_TYPE_NCHAR: case YAPI_TYPE_NVARCHAR:
+        case YAPI_TYPE_CLOB: case YAPI_TYPE_NCLOB:
+        case YAPI_TYPE_JSON: case YAPI_TYPE_ROWID: case YAPI_TYPE_BIT:
+            return 2;  /* text */
+        case YAPI_TYPE_BINARY:
+            return 3;  /* binary */
+        case YAPI_TYPE_DATE: case YAPI_TYPE_TIMESTAMP:
+        case YAPI_TYPE_SHORTTIME: case YAPI_TYPE_DS_INTERVAL:
+        case YAPI_TYPE_YM_INTERVAL:
+            return 4;  /* time */
+        default:
+            return 0;
+    }
+}
+
 static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned numElements, unsigned arrayPos,
     PyObject* value, AnpVar* oldVar, AnpVar** newVar)
 {
@@ -322,6 +349,10 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
     *newVar = NULL;
 
     bool isValueVar = anpCheckVar(value);
+    if (isValueVar && ((AnpVar*)value)->elements < numElements) {
+        PyErr_SetString(PyExc_ValueError, "input Var arraysize is smaller than batch size");
+        return YAPI_ERROR;
+    }
 
     if (oldVar != NULL) {
         if (isValueVar) {
@@ -401,7 +432,13 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
             needCreateVar = true;
         }
 
-        if (!oldIsLob && (oldVar->bufferSize < bindCostSize * numElements)) {
+        size_t totalCost = (size_t)bindCostSize * (size_t)numElements;
+        if (!oldIsLob && totalCost > (size_t)INT32_MAX) {
+            anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "bind buffer size overflow");
+            return YAPI_ERROR;
+        }
+        if (!oldIsLob && ((size_t)oldVar->bufferSize < totalCost)) {
             needCreateVar = true;
         }
 
@@ -445,14 +482,17 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
                         default:
                             anpRaiseExceptionFromString(anpNotSupportedException,
                                 "cannot promote a non-numeric batch value");
+                            Py_CLEAR(*newVar);
                             return YAPI_ERROR;
                     }
                     if (previousValue == NULL) {
+                        Py_CLEAR(*newVar);
                         return YAPI_ERROR;
                     }
                     int result = anpVarSetValue(cursor->connection->hConn, *newVar, j, previousValue);
                     Py_DECREF(previousValue);
                     if (result < 0) {
+                        Py_CLEAR(*newVar);
                         return YAPI_ERROR;
                     }
                 }
@@ -467,26 +507,49 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
                     (*newVar)->dataOffset = oldVar->dataOffset;
                 }
             } else if (!reencodeNumericRows && !oldIsLob) {
-                // char/varchar -> clob or binary -> blob rebuild: rewrite the
-                // already-bound rows into the new LOB var's fixed locator slots,
-                // otherwise those rows are lost across the type switch.
-                bool srcHasTerm = ((*newVar)->transType == YAPI_TYPE_CLOB ||
-                                   (*newVar)->transType == YAPI_TYPE_NCLOB);
-                uint32_t srcOff = 0;
-                for (uint32_t j = 0; j < arrayPos; j++) {
-                    int32_t len = oldVar->indicator[j];
-                    if (len < 0) {
-                        continue;  // NULL occupies no byte in the old char buffer
+                // CUR-008: migrate already-bound rows into the new LOB var. The
+                // old var's layout depends on its own dbType (not the new type):
+                //   - text types (CHAR/VARCHAR/NCHAR/NVARCHAR/ROWID/BIT/…):
+                //     packed bytes with a '\0' terminator per row;
+                //   - BINARY: packed bytes, no terminator;
+                //   - fixed-slot numeric/bool: read value via anpVarToPython.
+                // The old code assumed text layout for everything and took the
+                // terminator flag from the NEW type, causing OOB reads (bool/x)
+                // and step drift (binary /* -> "\0xx").
+                bool oldIsText = (oldVar->dbType == YAPI_TYPE_CHAR || oldVar->dbType == YAPI_TYPE_VARCHAR ||
+                                  oldVar->dbType == YAPI_TYPE_NCHAR || oldVar->dbType == YAPI_TYPE_NVARCHAR ||
+                                  oldVar->dbType == YAPI_TYPE_ROWID || oldVar->dbType == YAPI_TYPE_BIT ||
+                                  oldVar->dbType == YAPI_TYPE_YM_INTERVAL || oldVar->dbType == YAPI_TYPE_DS_INTERVAL ||
+                                  oldVar->dbType == YAPI_TYPE_SHORTTIME || oldVar->dbType == YAPI_TYPE_DATE ||
+                                  oldVar->dbType == YAPI_TYPE_TIMESTAMP);
+                bool oldIsBinary = (oldVar->dbType == YAPI_TYPE_BINARY);
+                if (oldIsText || oldIsBinary) {
+                    bool srcHasTerm = oldIsText;
+                    uint32_t srcOff = 0;
+                    for (uint32_t j = 0; j < arrayPos; j++) {
+                        int32_t len = oldVar->indicator[j];
+                        if (len < 0) {
+                            continue;  // NULL occupies no byte in the old packed buffer
+                        }
+                        if (yapiLobWrite(cursor->connection->hConn,
+                                         *(YapiLobLocator**)((*newVar)->data + j * sizeof(YapiLobLocator*)),
+                                         NULL, (uint8_t*)(oldVar->data + srcOff), (uint64_t)len) != YAPI_SUCCESS) {
+                            Py_CLEAR(*newVar);
+                            return YAPI_ERROR;
+                        }
+                        srcOff += (uint32_t)len;
+                        if (srcHasTerm) {
+                            srcOff += 1;
+                        }
                     }
-                    if (yapiLobWrite(cursor->connection->hConn,
-                                     *(YapiLobLocator**)((*newVar)->data + j * sizeof(YapiLobLocator*)),
-                                     NULL, (uint8_t*)(oldVar->data + srcOff), (uint64_t)len) != YAPI_SUCCESS) {
-                        return YAPI_ERROR;
-                    }
-                    srcOff += (uint32_t)len;
-                    if (srcHasTerm) {
-                        srcOff += 1;  // char/varchar packed an extra '\0' per row
-                    }
+                } else {
+                    // Fixed-slot numeric/bool rows: their packed-value form is
+                    // non-text, and writing them into a LOB would corrupt (or
+                    // crash) the write. Fail fast rather than silently damage.
+                    anpRaiseExceptionFromString(anpNotSupportedException,
+                        "cannot switch to LOB after binding non-text values");
+                    Py_CLEAR(*newVar);
+                    return YAPI_ERROR;
                 }
             }
             varToSet = *newVar;
@@ -529,6 +592,13 @@ YapiResult anpCursorSetBindByPos(AnpCursor* cursor, PyObject* parameters, unsign
     // check if sql param count
     if (cursor->sqlParamCnt < numParams) {
         anpRaiseExceptionFromString(anpProgrammingErrorException, "too many bind parameters");
+        return YAPI_ERROR;
+    }
+    if (numParams < cursor->sqlParamCnt) {
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "expecting %d bind parameters, got %u", cursor->sqlParamCnt, numParams);
+        anpRaiseExceptionFromString(anpProgrammingErrorException, message);
         return YAPI_ERROR;
     }
 
@@ -991,27 +1061,26 @@ static void resetBindAnpVars(AnpCursor* cursor)
 static int anpCursorValidateBatchBindValue(PyObject *types, PyObject *key,
                                             PyObject *value)
 {
-    int family = 0;  /* 1 = numeric, 2 = text */
+    int family = 0;  /* 1 = numeric, 2 = text, 3 = binary, 4 = time */
     if (value == Py_None) {
         return 0;
     }
     if (anpCheckVar(value)) {
-        YapiType type = ((AnpVar*)value)->dbType;
-        if (anpVarIsNativeNumericType(type) || type == YAPI_TYPE_NUMBER ||
-            type == YAPI_TYPE_NUMBER_FLOAT) {
-            family = 1;
-        } else if (type == YAPI_TYPE_CHAR || type == YAPI_TYPE_VARCHAR ||
-                   type == YAPI_TYPE_NCHAR || type == YAPI_TYPE_NVARCHAR ||
-                   type == YAPI_TYPE_CLOB || type == YAPI_TYPE_NCLOB ||
-                   type == YAPI_TYPE_JSON) {
-            family = 2;
-        }
+        family = anpTypeFamilyOf(((AnpVar*)value)->dbType);
     } else if (PyUnicode_Check(value)) {
         family = 2;
-    } else if (!PyBool_Check(value) &&
-               (PyLong_Check(value) || PyFloat_Check(value) ||
-                (anpPyTypeDecimal != NULL &&
-                 PyObject_TypeCheck(value, anpPyTypeDecimal)))) {
+    } else if (PyBool_Check(value)) {
+        family = 1;
+    } else if (PyBytes_Check(value) || PyByteArray_Check(value)) {
+        family = 3;
+    } else if ((anpPyTypeDateTime != NULL && PyObject_TypeCheck(value, anpPyTypeDateTime)) ||
+               (anpPyTypeDate != NULL && PyObject_TypeCheck(value, anpPyTypeDate)) ||
+               (anpPyTypeTime != NULL && PyObject_TypeCheck(value, anpPyTypeTime)) ||
+               (anpPyTypeTimeDelta != NULL && PyObject_TypeCheck(value, anpPyTypeTimeDelta))) {
+        family = 4;
+    } else if (PyLong_Check(value) || PyFloat_Check(value) ||
+               (anpPyTypeDecimal != NULL &&
+                PyObject_TypeCheck(value, anpPyTypeDecimal))) {
         family = 1;
     }
     if (family == 0) {
@@ -1103,8 +1172,9 @@ static int anpInternalPrepare(AnpCursor* cursor, PyObject *sqlStr, PyObject* exe
     }
     if (sqlStr == cursor->statment && !cursor->isFail) {
         sqlStr = cursor->statment;
-        if (execArgs && ((PySequence_Check(cursor->bindVariables) ^ PySequence_Check(execArgs)) ||
-                         (PyDict_Check(cursor->bindVariables) ^ PyDict_Check(execArgs)))) {
+        if (execArgs && (!cursor->bindVariables ||
+                         ((PySequence_Check(cursor->bindVariables) ^ PySequence_Check(execArgs)) ||
+                          (PyDict_Check(cursor->bindVariables) ^ PyDict_Check(execArgs))))) {
             Py_CLEAR(cursor->bindVariables);
         }
         return 0;
@@ -1190,6 +1260,16 @@ static PyObject* anpCursorExecute(AnpCursor* cursor, PyObject* args, PyObject* k
     if (execArgs && anpCursorSetBindVariables(cursor, execArgs, 1, 0) < 0) {
         cursor->isFail = 1;
         return PyErr_Occurred() ? NULL : anpRaiseAndReturnNullException();
+    }
+
+    /* CUR-006: a previous executemany left YAPI_ATTR_PARAMSET_SIZE > 1; single
+     * execute must reset it to 1 so it only runs one parameter set (and never
+     * replays stale rows of the previous batch). */
+    {
+        uint32_t paramSetSize = 1;
+        if (yapiSetStmtAttr(cursor->hStmt, YAPI_ATTR_PARAMSET_SIZE, &paramSetSize, sizeof(uint32_t)) != YAPI_SUCCESS) {
+            return NULL;
+        }
     }
 
     if (anpCursorPerformBind(cursor) != YAPI_SUCCESS) {
