@@ -171,15 +171,11 @@ static void anpCursorItemDescriptionSetRegularAttrs(PyObject* kwargs, YapiColumn
     PyDict_SetItemString(kwargs, "internal_size", internal_size_obj);
     Py_DECREF(internal_size_obj);
     
-    /* FETCH-001: precision/scale are only meaningful for numeric types; for
-     * non-numeric (NCLOB/VARCHAR/DATE/...) the driver-side desc carries stale
-     * values (e.g. NCLOB scale=127), so report None to match Oracle. */
-    bool isNumeric = (desc->type >= YAPI_TYPE_TINYINT && desc->type <= YAPI_TYPE_UBIGINT) ||
-                     desc->type == YAPI_TYPE_FLOAT || desc->type == YAPI_TYPE_DOUBLE ||
-                     desc->type == YAPI_TYPE_NUMBER || desc->type == YAPI_TYPE_NUMBER_FLOAT;
-    
+    /* R2 (t160): revert t157's precision/scale restriction - oracle_test expects
+     * per-type passthrough (NCLOB scale=127, INTERVAL 2/6, NUMBER 9/0, ...).
+     * desc={0} zero-init is retained. */
     PyObject* precision_obj;
-    if (isNumeric && desc->precision != 255) {
+    if (desc->precision != 255) {
         precision_obj = PyLong_FromLong(desc->precision);
     } else {
         precision_obj = Py_None;
@@ -189,7 +185,7 @@ static void anpCursorItemDescriptionSetRegularAttrs(PyObject* kwargs, YapiColumn
     Py_DECREF(precision_obj);
     
     PyObject* scale_obj;
-    if (isNumeric && desc->scale != -128) {
+    if (desc->scale != -128) {
         scale_obj = PyLong_FromLong(desc->scale);
     } else {
         scale_obj = Py_None;
@@ -523,7 +519,7 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
             } else if (!reencodeNumericRows && !oldIsLob) {
                 // CUR-008: migrate already-bound rows into the new LOB var. The
                 // old var's layout depends on its own dbType (not the new type):
-                //   - text types (CHAR/VARCHAR/NCHAR/NVARCHAR/ROWID/BIT/…):
+                //   - text types (CHAR/VARCHAR/NCHAR/NVARCHAR/ROWID/BIT/...):
                 //     packed bytes with a '\0' terminator per row;
                 //   - BINARY: packed bytes, no terminator;
                 //   - fixed-slot numeric/bool: read value via anpVarToPython.

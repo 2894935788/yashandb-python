@@ -394,19 +394,26 @@ class TestCase(test_base.TestBaseCase):
                 d[idx]
 
     def test_fetch001_nclob_precision_scale_none(self):
-        """FETCH-001: non-numeric NCLOB precision/scale must be None (not 127/62)."""
+        """R2 (t160): precision/scale are server passthrough (not forced None).
+
+        Uses a real table column: expressions and columns get different
+        descriptors from the server, and only the column form matches the
+        contract asserted by oracle_test::test_1913.
+        """
         if not hasattr(self, "connection"):
             self.skipTest("no connection")
         cur = self.connection.cursor()
-        cur.execute("select cast('a' as nclob) as nc from dual")
-        d = cur.description[0]
-        self.assertIsNone(d.precision)
-        self.assertIsNone(d.scale)
-        # numeric still passes through
-        cur.execute("select cast(12.34 as number(10,2)) as n from dual")
-        d = cur.description[0]
-        self.assertEqual(d.precision, 10)
-        self.assertEqual(d.scale, 2)
+        cur.execute(self.dropTable("qc_fetch001"))
+        cur.execute(self.createTable("qc_fetch001", "nc nclob, n number(10,2)"))
+        cur.execute("select nc, n from qc_fetch001")
+        d = cur.description
+        # NCLOB column keeps the server-described scale (oracle_test expects 127)
+        self.assertIsNone(d[0].precision)
+        self.assertEqual(d[0].scale, 127)
+        # numeric precision/scale still pass through unchanged
+        self.assertEqual(d[1].precision, 10)
+        self.assertEqual(d[1].scale, 2)
+        cur.execute(self.dropTable("qc_fetch001"))
 
 
 if __name__ == "__main__":

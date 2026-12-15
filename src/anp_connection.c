@@ -353,8 +353,10 @@ static PyObject *anpConnectionCommit(AnpConnection *conn, PyObject *args)
 static PyObject *anpConnectionCommitInner(AnpConnection *conn, PyObject *args)
 {
     YapiResult ret;
-    if (!anpConnectionIsConnected(conn)) {
-        return NULL;  /* CP-013: keep the InterfaceError from IsConnected */
+    if (conn->hConn == NULL) {
+        /* R1: cx_Oracle asserts DatabaseError for commit/rollback after close. */
+        anpRaiseExceptionFromString(anpDatabaseErrorException, "not connected");
+        return NULL;
     }
     if (conn->autocommit) {
         return anpRaiseExceptionFromString(anpNotSupportedException, "Cannot commit when autocommit is enabled.");
@@ -388,8 +390,10 @@ static PyObject *anpConnectionRollback(AnpConnection *conn, PyObject *args)
 static PyObject *anpConnectionRollbackInner(AnpConnection *conn, PyObject *args)
 {
     YapiResult ret;
-    if (!anpConnectionIsConnected(conn)) {
-        return NULL;  /* CP-013: keep the InterfaceError from IsConnected */
+    if (conn->hConn == NULL) {
+        /* R1: cx_Oracle asserts DatabaseError for commit/rollback after close. */
+        anpRaiseExceptionFromString(anpDatabaseErrorException, "not connected");
+        return NULL;
     }
     if (conn->autocommit) {
         return anpRaiseExceptionFromString(anpNotSupportedException, "Cannot rollback when autocommit is enabled.");

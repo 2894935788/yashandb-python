@@ -202,12 +202,15 @@ class TestCase(test_base.TestBaseCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_cp013_commit_rollback_after_close(self):
-        """CP-013: commit/rollback after close raise InterfaceError (not empty)."""
+        """R1: commit/rollback after close raise DatabaseError (cx_Oracle semantics, readable message)."""
         conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd)
         conn.close()
         for op in (conn.commit, conn.rollback):
-            with self.assertRaises(yaspy.InterfaceError):
+            with self.assertRaises(yaspy.DatabaseError):
                 op()
+        # execute after close stays InterfaceError
+        with self.assertRaises(yaspy.InterfaceError):
+            conn.cursor().execute("select 1 from dual")
 
     def test_lif001_repeated_connection_init_rejected(self):
         """LIF-001: repeated Connection.__init__ must raise InterfaceError."""
