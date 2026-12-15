@@ -7,7 +7,15 @@
 
 PyObject* anpNewConnection(PyTypeObject* type, PyObject* args, PyObject* keywordArgs)
 {
-    return type->tp_alloc(type, 0);
+    AnpConnection* conn = (AnpConnection*)type->tp_alloc(type, 0);
+    if (conn != NULL) {
+        conn->lock = PyThread_allocate_lock();
+        if (conn->lock == NULL) {
+            Py_DECREF((PyObject*)conn);
+            return NULL;
+        }
+    }
+    return (PyObject*)conn;
 }
 
 void anpConnectionRegisterCursor(AnpConnection *conn, AnpCursor *cursor)
@@ -83,6 +91,10 @@ static void anpFreeConnection(AnpConnection *conn)
     Py_CLEAR(conn->pool);
     Py_CLEAR(conn->username);
     Py_CLEAR(conn->dsn);
+    if (conn->lock != NULL) {
+        PyThread_free_lock(conn->lock);
+        conn->lock = NULL;
+    }
     Py_TYPE(conn)->tp_free((PyObject*) conn);
 }
 
@@ -113,7 +125,10 @@ static PyObject* anpReprConnection(AnpConnection* connection)
     PyObject* format = PyUnicode_FromString("%s.%s to %s@%s");
     PyObject* user = connection->username ? connection->username : Py_None;
     PyObject* dsn = connection->dsn ? connection->dsn : Py_None;
-    PyObject* result = PyUnicode_Format(format, PyTuple_Pack(4, module, name, user, dsn));
+    PyObject* tuple = PyTuple_Pack(4, module, name, user, dsn);
+    PyObject* result = tuple ? PyUnicode_Format(format, tuple) : NULL;
+    Py_XDECREF(tuple);
+    Py_DECREF(format);  /* LEAK-002: release format + tuple */
 
     Py_DECREF(module);
     Py_DECREF(name);
@@ -155,6 +170,12 @@ static int anpConnectionSplitComponent(PyObject *sourceObj, const char *splitStr
 static int anpConnectionInit(AnpConnection *conn, PyObject *args,
                              PyObject *keywordArgs)
 {
+    /* LIF-001: reject repeated __init__ (would leak the previous session). */
+    if (conn->hConn != NULL) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "already connected");
+        return -1;
+    }
+
     PyObject *dsnObj, *userObj, *passwordObj, *numberAsObj;
     int closeWithRollback = 0;
     PyObject *useNativeTypeObj = Py_False;
@@ -177,7 +198,7 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
         return -1;
     }
 
-    if (yapiAllocEnv(&anpEnv) != YAPI_SUCCESS) {
+    if (anpEnv == NULL && yapiAllocEnv(&anpEnv) != YAPI_SUCCESS) {
         return anpRaiseAndReturnIntException();
     }
 
@@ -255,7 +276,23 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
     return 0;
 }
 
+static PyObject *anpConnectionCloseInner(AnpConnection *conn, PyObject *args);
+
 static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
+{
+    if (conn->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(conn->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    PyObject* r = anpConnectionCloseInner(conn, args);
+    if (conn->lock != NULL) {
+        PyThread_release_lock(conn->lock);
+    }
+    return r;
+}
+
+static PyObject *anpConnectionCloseInner(AnpConnection *conn, PyObject *args)
 {
     if (!anpConnectionIsConnected(conn)) {
         return NULL;
@@ -297,7 +334,23 @@ static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
     Py_RETURN_NONE;
 }
 
+static PyObject *anpConnectionCommitInner(AnpConnection *conn, PyObject *args);
+
 static PyObject *anpConnectionCommit(AnpConnection *conn, PyObject *args)
+{
+    if (conn->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(conn->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    PyObject* r = anpConnectionCommitInner(conn, args);
+    if (conn->lock != NULL) {
+        PyThread_release_lock(conn->lock);
+    }
+    return r;
+}
+
+static PyObject *anpConnectionCommitInner(AnpConnection *conn, PyObject *args)
 {
     YapiResult ret;
     if (!anpConnectionIsConnected(conn)) {
@@ -316,7 +369,23 @@ static PyObject *anpConnectionCommit(AnpConnection *conn, PyObject *args)
     Py_RETURN_NONE;
 }
 
+static PyObject *anpConnectionRollbackInner(AnpConnection *conn, PyObject *args);
+
 static PyObject *anpConnectionRollback(AnpConnection *conn, PyObject *args)
+{
+    if (conn->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(conn->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    PyObject* r = anpConnectionRollbackInner(conn, args);
+    if (conn->lock != NULL) {
+        PyThread_release_lock(conn->lock);
+    }
+    return r;
+}
+
+static PyObject *anpConnectionRollbackInner(AnpConnection *conn, PyObject *args)
 {
     YapiResult ret;
     if (!anpConnectionIsConnected(conn)) {

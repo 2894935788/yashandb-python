@@ -209,6 +209,25 @@ class TestCase(test_base.TestBaseCase):
             with self.assertRaises(yaspy.InterfaceError):
                 op()
 
+    def test_lif001_repeated_connection_init_rejected(self):
+        """LIF-001: repeated Connection.__init__ must raise InterfaceError."""
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            with self.assertRaises(yaspy.InterfaceError):
+                conn.__init__(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        finally:
+            conn.close()
+
+    def test_lif002_repeated_cursor_init_rejected(self):
+        """LIF-002: repeated Cursor.__init__ must raise InterfaceError."""
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            cur = conn.cursor()
+            with self.assertRaises(yaspy.InterfaceError):
+                cur.__init__(conn)
+        finally:
+            conn.close()
+
   
 if __name__ == '__main__':
     test_base.run_test_cases()

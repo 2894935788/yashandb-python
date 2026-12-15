@@ -52,6 +52,9 @@ int yaspyModuleAddApiType(PyObject *module, const char *name, YapiType defaultDb
 static PyObject* anpModuleTimeFromTicks(PyObject* module, PyObject* args)
 {
     PyObject *dateTime = PyDateTime_FromTimestamp(args);
+    if (dateTime == NULL) {
+        return NULL;  /* OOM-001: PyDateTime_FromTimestamp failed */
+    }
     int hour = PyDateTime_DATE_GET_HOUR(dateTime);
     int minute = PyDateTime_DATE_GET_MINUTE(dateTime);
     int second = PyDateTime_DATE_GET_SECOND(dateTime);
@@ -77,6 +80,16 @@ static PyMethodDef AnchorMethods[] = {
     { NULL }
 };
 
+/* LEAK-001: release the process-global env exactly once at interpreter exit
+ * (mirrors the single env allocated on first use). */
+static void BMPModuleFree(void *module)
+{
+    if (anpEnv != NULL) {
+        yapiReleaseEnv(anpEnv);
+        anpEnv = NULL;
+    }
+}
+
 static struct PyModuleDef yaspy_module = {
         PyModuleDef_HEAD_INIT,
         "yaspy",
@@ -87,7 +100,7 @@ static struct PyModuleDef yaspy_module = {
         NULL,                                  // m_reload
         NULL,                                  // traverse
         NULL,                                  // clear
-        NULL                                   // free
+        BMPModuleFree                           // free
 };
 
 PyMODINIT_FUNC

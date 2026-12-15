@@ -28,6 +28,9 @@ typedef struct StAnpCursor {
 
     bool isOpen;
     bool isFail;
+    /* GIL-001: set while an execute/executemany is in flight; concurrent use
+     * of the same cursor raises InterfaceError instead of corrupting hStmt. */
+    int busy;
 } AnpCursor;
 
 YapiResult anpRegistCursor(PyObject* module);

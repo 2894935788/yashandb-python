@@ -77,13 +77,12 @@ static PyObject *anpErrorStr(AnpError *error)
 
     PyObject *pyErrCodeMsg = PyUnicode_Decode(errCodeMsg, strlen(errCodeMsg), NULL, NULL);
     if (!pyErrCodeMsg) {
-        Py_DECREF(pyErrCodeMsg);
-        return NULL;
+        return NULL;  /* ERR-001: pyErrCodeMsg is NULL, must not Py_DECREF it */
     }
 
     PyObject *pyErrorMsg = PyUnicode_Concat(pyErrCodeMsg, error->message);
     if (!pyErrorMsg) {
-        Py_DECREF(pyErrorMsg);
+        Py_DECREF(pyErrCodeMsg);  /* ERR-001: pyErrorMsg is NULL; release the non-NULL one */
         return NULL;
     }
 

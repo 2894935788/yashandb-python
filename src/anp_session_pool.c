@@ -122,7 +122,7 @@ static int anpSessionPoolInit(AnpSessionPool* pool, PyObject* args, PyObject* ke
         return -1;
     }
 
-    if (yapiAllocEnv(&anpEnv) != YAPI_SUCCESS) {
+    if (anpEnv == NULL && yapiAllocEnv(&anpEnv) != YAPI_SUCCESS) {
         return anpRaiseAndReturnIntException();
     }
     if (yapiAllocConnectionPool(anpEnv, &pool->hConnPool) != YAPI_SUCCESS) {

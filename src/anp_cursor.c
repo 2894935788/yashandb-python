@@ -8,6 +8,13 @@
 
 static int anpCursorInit(AnpCursor* cursor, PyObject* arguments, PyObject* keywordArgs)
 {
+    /* LIF-002: reject repeated __init__ (would leave the previous cursor in
+     * connection->openCursors dangling). */
+    if (cursor->connection != NULL) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor already initialized");
+        return -1;
+    }
+
     static char*   keywords[] = {"connection", "scrollable", NULL};
     PyObject*      scrollObject;
     AnpConnection* connection;
@@ -1213,7 +1220,34 @@ static int anpInternalPrepare(AnpCursor* cursor, PyObject *sqlStr, PyObject* exe
     return 0;
 }
 
+static PyObject* anpCursorExecuteInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs);
+
 static PyObject* anpCursorExecute(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
+{
+    PyObject* result;
+    /* GIL-001: reject concurrent use of the same cursor. */
+    if (cursor->busy) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor is already executing");
+        return NULL;
+    }
+    cursor->busy = 1;
+    /* GIL-002/003: serialize the connection's round-trip so two cursors on one
+     * connection (or a concurrent close) cannot interleave inside the no-GIL
+     * yapi window. */
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(cursor->connection->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    result = anpCursorExecuteInner(cursor, args, keywordArgs);
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        PyThread_release_lock(cursor->connection->lock);
+    }
+    cursor->busy = 0;
+    return result;
+}
+
+static PyObject* anpCursorExecuteInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
 {
     PyObject *sqlStr, *execArgs;
     int16_t  numQueryColumns;
@@ -1512,7 +1546,30 @@ static PyObject* anpCursorCallProc(AnpCursor* cursor, PyObject* args)
     return result;
 }
 
+static PyObject* anpCursorExecuteManyInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs);
+
 static PyObject* anpCursorExecuteMany(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
+{
+    PyObject* result;
+    if (cursor->busy) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor is already executing");
+        return NULL;
+    }
+    cursor->busy = 1;
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(cursor->connection->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    result = anpCursorExecuteManyInner(cursor, args, keywordArgs);
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        PyThread_release_lock(cursor->connection->lock);
+    }
+    cursor->busy = 0;
+    return result;
+}
+
+static PyObject* anpCursorExecuteManyInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
 {
     PyObject *sqlStr;
     PyObject *execArgs;

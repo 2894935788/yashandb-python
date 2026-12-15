@@ -965,10 +965,12 @@ int adjustAnpVarBuffSize(AnpVar* var, uint32_t elementSize)
             relocSize = (size_t)(var->bufferSize*2);
         }
 
-        var->data = PyMem_Realloc(var->data, relocSize);
-        if (var->data == NULL) {
+        /* OOM-004: use a temp so a failed realloc keeps var->data intact. */
+        void* newData = PyMem_Realloc(var->data, relocSize);
+        if (newData == NULL) {
             return -1;
         }
+        var->data = newData;
 
         var->bufferSize = relocSize;
         var->size = elementSize;
