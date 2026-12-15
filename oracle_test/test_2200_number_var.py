@@ -347,7 +347,11 @@ class TestCase(test_env.BaseTestCase):
         in_values = [decimal.Decimal("9.99999999999999e+125"),
                      decimal.Decimal("-9.99999999999999e+125"), 0.0, 1e-130,
                      -1e-130]
-        out_values = ['9.99999999999999E+125', '-9.99999999999999E+125',
+        # t144 product decision: parameter readback (`select :1 from dual`)
+        # returns the server's raw text (client-side normalization removed).
+        # Values below are the server's verbatim output.
+        out_values = ['9.999999999999990000000000000000000E+125',
+                      '-9.99999999999999000000000000000000E+125',
                       '0', '1.0000000000000001E-130', '-1.0000000000000001E-130']
         for in_value, out_value in zip(in_values, out_values):
             self.cursor.execute("select :1 from dual", (in_value,))

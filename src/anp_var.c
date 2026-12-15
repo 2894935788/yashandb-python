@@ -725,26 +725,10 @@ static PyObject *anpVarToPython(YapiConnect* hConn, AnpVar* var, uint32_t pos)
             break;
 
         case YAPI_TYPE_VARCHAR:
-            /* Same UTF-8 decoding as above; bind-parameter readback is also
-             * normalized below (isParamReadback comes from the column name,
-             * not the buffer size). */
+            /* NUMBER transported as text and real varchar columns are returned
+             * as-is (the server's original text). No client-side normalization
+             * per the t144 product decision. */
             result = PyUnicode_DecodeUTF8(data, (Py_ssize_t)var->indicator[pos], "strict");
-            if (result != NULL && var->connection != NULL &&
-                var->isParamReadback) {
-                /* Purpose: keep the short text form for `select :1 from dual`,
-                 * where the server renders the bound NUMBER at full precision.
-                 * Real varchar columns never reach this block. */
-                const char* utf8 = PyUnicode_AsUTF8(result);
-                if (utf8 != NULL && (strchr(utf8, 'e') != NULL || strchr(utf8, 'E') != NULL)) {
-                    PyObject* norm = anpNormalizeNumberText(utf8);
-                    if (norm == NULL) {
-                        Py_DECREF(result);
-                        return NULL;
-                    }
-                    Py_DECREF(result);
-                    result = norm;
-                }
-            }
             break;
 
         case YAPI_TYPE_NCHAR:

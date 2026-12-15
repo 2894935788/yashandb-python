@@ -244,11 +244,13 @@ class TestCase(test_base.TestBaseCase):
         self.assertEqual(Decimal(got), Decimal("9.99999999999999e+125"))
         conn.close()
 
-    # ---- VAR-021: param readersback (dual) normalized vs column raw ----
-    def test_var021_dual_normalized_column_raw(self):
-        """VAR-021: the parameter-readback (:1) path is normalized (short), while
-        a NUMBER column with number_as='str' stays raw (long). This asymmetry is
-        the intentional baseline (reverted in t139), not a defect."""
+    # ---- VAR-021: dual (param readback) returns server raw text ----
+    def test_var021_dual_server_raw_text(self):
+        """VAR-021 (t144): client normalization was removed; select :1 from dual
+        returns the server's raw (long) NUMBER text. A NUMBER column with
+        number_as='str' also stays raw, but the server renders the dual VARCHAR
+        path differently from the column's client-side yacNumberToText, so the
+        two text forms may differ."""
         conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd,
                              number_as="str")
         cur = conn.cursor()
@@ -259,10 +261,9 @@ class TestCase(test_base.TestBaseCase):
         col = cur.fetchone()[0]
         cur.execute("select :1 from dual", (Decimal("9.99999999999999e+125"),))
         dual = cur.fetchone()[0]
-        self.assertEqual(dual, "9.99999999999999E+125")
+        self.assertEqual(dual, "9.999999999999990000000000000000000E+125")
         self.assertTrue(col.startswith("9.999999999999990000000000000000000"),
-                        "column should stay raw/padded, got %r" % col)
-        self.assertNotEqual(dual, col)
+                        "column should stay raw, got %r" % col)
         conn.close()
 
     # ---- CUR-001/003/004/005: callproc robustness ----
@@ -448,17 +449,17 @@ class TestCase(test_base.TestBaseCase):
         finally:
             self.cursor.execute("drop table if exists %s" % tbl)
 
-    # ---- VAR-026: dual readback still normalized ----
-    def test_var026_dual_readback_normalized(self):
-        """VAR-026: select :1 from dual must yield the exact strings test_2227
-        expects (default number_as mode)."""
+    # ---- VAR-026 (t144 withdrawn): dual returns server raw text ----
+    def test_var026_dual_server_raw_text(self):
+        """VAR-026 (t144): select :1 from dual returns the server's original
+        (long) text; client-side normalization was removed."""
         in_outs = [
-            (Decimal("9.99999999999999e+125"), "9.99999999999999E+125"),
-            (Decimal("-9.99999999999999e+125"), "-9.99999999999999E+125"),
+            (Decimal("9.99999999999999e+125"), "9.999999999999990000000000000000000E+125"),
+            (Decimal("-9.99999999999999e+125"), "-9.99999999999999000000000000000000E+125"),
             (0.0, "0"),
             (1e-130, "1.0000000000000001E-130"),
             (-1e-130, "-1.0000000000000001E-130"),
-            (Decimal("1e-130"), "1E-130"),
+            (Decimal("1e-130"), "1.000000000000000000000000000000000E-130"),
             (Decimal("0"), "0"),
         ]
         for v, exp in in_outs:

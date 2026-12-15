@@ -780,24 +780,6 @@ static int anpCursorPerformDefine(AnpCursor* cursor, uint32_t numQueryColumns)
             return -1;
         }
 
-        // t133: mark a single bind-parameter readback by column name (":1" ->
-        // true; ":1*1" -> false). anpVarToPython uses this to normalize
-        // NUMBER-as-text only for these, since the descriptor is identical to a
-        // real varchar2(65534) column and the name is the only reliable signal.
-        var->isParamReadback = false;
-        if (queryInfo.name != NULL && queryInfo.name[0] == ':') {
-            const char* p = queryInfo.name + 1;
-            bool namedParam = (*p != '\0');
-            for (; *p != '\0'; p++) {
-                if (!((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') ||
-                      (*p >= 'a' && *p <= 'z') || *p == '_')) {
-                    namedParam = false;
-                    break;
-                }
-            }
-            var->isParamReadback = namedParam;
-        }
-
         // For VECTOR type, set the vector format from column metadata
         if (queryInfo.type == YAPI_TYPE_VECTOR) {
             var->typeData.vectorFormat = (YapiVectorFormat)queryInfo.vector.format;
