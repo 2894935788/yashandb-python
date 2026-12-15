@@ -3,8 +3,39 @@
 #include "anp_connection.h"
 #include "anp_number_as.h"
 
+/* Remove a connection from its pool's outstanding set (no-op if untracked). */
+void anpSessionPoolUntrackConnection(PyObject* connObj)
+{
+    AnpConnection* conn = (AnpConnection*)connObj;
+    if (conn->pool == NULL) {
+        return;
+    }
+    AnpSessionPool* owner = (AnpSessionPool*)conn->pool;
+    if (owner->conns == NULL) {
+        return;
+    }
+    Py_ssize_t idx = PySequence_Index(owner->conns, connObj);
+    if (idx >= 0) {
+        (void)PySequence_DelItem(owner->conns, idx);
+    }
+    PyErr_Clear();
+}
+
 static void anpSessionPoolFree(AnpSessionPool* pool)
 {
+    /* CP-002/CP-011: invalidate outstanding acquired connections so they do not
+     * hold a dangling hConn after the C pool is destroyed. */
+    if (pool->conns != NULL) {
+        Py_ssize_t n = PyList_Size(pool->conns);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            AnpConnection* c = (AnpConnection*)PyList_GET_ITEM(pool->conns, i);
+            if (c != NULL) {
+                c->hConn = NULL;
+                Py_CLEAR(c->pool);
+            }
+        }
+        Py_CLEAR(pool->conns);
+    }
     if (pool->hConnPool != NULL) {
         Py_BEGIN_ALLOW_THREADS
         yapiConnectionPoolDestroy(pool->hConnPool, pool->mode);
@@ -28,7 +59,12 @@ static PyObject* anpSessionPoolRepr(AnpSessionPool* pool)
     }
     
     PyObject* format = PyUnicode_FromString("%s.%s to %s@%s");
-    PyObject* result = PyUnicode_Format(format, PyTuple_Pack(4, module, name, pool->username, pool->dsn));
+    PyObject* user = pool->username ? pool->username : Py_None;
+    PyObject* dsn = pool->dsn ? pool->dsn : Py_None;
+    PyObject* tuple = PyTuple_Pack(4, module, name, user, dsn);
+    PyObject* result = tuple ? PyUnicode_Format(format, tuple) : NULL;
+    Py_XDECREF(tuple);
+    Py_DECREF(format);  /* CP-008: leak */
 
     Py_DECREF(module);
     Py_DECREF(name);
@@ -57,6 +93,28 @@ static int anpSessionPoolInit(AnpSessionPool* pool, PyObject* args, PyObject* ke
         return -1;
     }
 
+    /* CP-009: reject repeated __init__ on the same pool object (otherwise the
+     * previous pool/sessions leak; refuse rather than silently stack). */
+    if (pool->hConnPool != NULL) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "already created");
+        return -1;
+    }
+
+    /* CP-006: reject oversized dsn/user/password before the (int16_t) narrowing
+     * in yapiConnectionPoolCreate, otherwise a long password is silently
+     * truncated and can still authenticate (matches connect()'s NATIVE-003 guard). */
+    {
+        size_t dsnLen = strlen(dsn), userLen = strlen(user), passwordLen = strlen(password);
+        if (dsnLen > INT16_MAX || userLen > INT16_MAX || passwordLen > INT16_MAX) {
+            const char* field = (dsnLen > INT16_MAX) ? "dsn" : ((userLen > INT16_MAX) ? "user" : "password");
+            size_t over = (dsnLen > INT16_MAX) ? dsnLen : ((userLen > INT16_MAX) ? userLen : passwordLen);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s length %zu exceeds the limit 32767", field, over);
+            anpRaiseExceptionFromString(anpProgrammingErrorException, msg);
+            return -1;
+        }
+    }
+
     pool->numberAs = ANP_NUMBER_AS_DECIMAL;
     pool->closeWithRollback = closeWithRollback != 0;
     pool->useNativeType = useNativeTypeObj == Py_True;
@@ -78,6 +136,10 @@ static int anpSessionPoolInit(AnpSessionPool* pool, PyObject* args, PyObject* ke
     pool->maxSessions = max;
     pool->sessionIncrement = increment;
     pool->mode = mode;
+    pool->conns = PyList_New(0);
+    if (pool->conns == NULL) {
+        return -1;
+    }
 
     YapiResult res;
     Py_BEGIN_ALLOW_THREADS
@@ -126,12 +188,27 @@ static PyObject *anpConnectionGet(AnpSessionPool *pool, PyObject *args)
     Py_END_ALLOW_THREADS
 
     if (res != YAPI_SUCCESS) {
+        Py_DECREF(conn);  /* CP-007: leak on acquire failure */
         return anpRaiseAndReturnNullException();
     }
     conn->hConnPool = pool->hConnPool;
     conn->numberAs = pool->numberAs;
     conn->closeWithRollback = pool->closeWithRollback;
     conn->useNativeType = pool->useNativeType;
+    /* CP-003: backfill username/dsn so repr(conn) does not deref NULL. */
+    conn->username = pool->username;
+    Py_XINCREF(conn->username);
+    conn->dsn = pool->dsn;
+    Py_XINCREF(conn->dsn);
+    /* CP-002: hold a strong reference to the pool + track this connection so it
+     * can be invalidated if the pool is closed/destroyed while it is borrowed. */
+    conn->pool = (PyObject*)pool;
+    Py_INCREF(pool);
+    if (PyList_Append(pool->conns, (PyObject*)conn) < 0) {
+        Py_DECREF(pool);
+        conn->pool = NULL;
+        return anpRaiseAndReturnNullException();
+    }
     return (PyObject*)conn;
 }
 
@@ -147,6 +224,11 @@ static PyObject *anpConnectionRelease(AnpSessionPool *pool, PyObject* args, PyOb
         return NULL;
     }
     if (!anpConnectionIsConnected(conn)) {
+        return NULL;
+    }
+    /* CP-010: the connection must belong to this pool. */
+    if (conn->hConnPool != pool->hConnPool) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "connection does not belong to this pool");
         return NULL;
     }
 
@@ -168,10 +250,25 @@ static PyObject *anpConnectionRelease(AnpSessionPool *pool, PyObject* args, PyOb
     res = yapiConnectionGiveBack(conn->hConn);
     Py_END_ALLOW_THREADS
 
+    /* CP-001: the C wrapper may already be freed even on GiveBack failure, so
+     * null the handle unconditionally to avoid a second GiveBack (double free)
+     * from del conn / conn.close(). */
+    conn->hConn = NULL;
+    /* CP-002: untrack the connection from the pool's outstanding set. */
+    if (conn->pool != NULL) {
+        AnpSessionPool* owner = (AnpSessionPool*)conn->pool;
+        if (owner->conns != NULL) {
+            Py_ssize_t idx = PySequence_Index(owner->conns, (PyObject*)conn);
+            if (idx >= 0) {
+                (void)PySequence_DelItem(owner->conns, idx);
+            }
+            PyErr_Clear();
+        }
+    }
+
     if (res != YAPI_SUCCESS) {
         return anpRaiseAndReturnNullException();
     }
-    conn->hConn = NULL;
     Py_RETURN_NONE;
 }
 
@@ -179,6 +276,18 @@ static PyObject* anpSessionPoolClose(AnpSessionPool* pool)
 {
     if (!anpSessionPoolIsCreated(pool)) {
         return NULL;
+    }
+
+    /* CP-002: invalidate any outstanding acquired connections before destroying
+     * the C pool so they never observe a dangling hConn. */
+    if (pool->conns != NULL) {
+        Py_ssize_t n = PyList_Size(pool->conns);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            AnpConnection* c = (AnpConnection*)PyList_GET_ITEM(pool->conns, i);
+            if (c != NULL) {
+                c->hConn = NULL;
+            }
+        }
     }
 
     if (pool->hConnPool != NULL) {
@@ -189,6 +298,7 @@ static PyObject* anpSessionPoolClose(AnpSessionPool* pool)
         if (res != YAPI_SUCCESS) {
             return anpRaiseAndReturnNullException();
         }
+        pool->hConnPool = NULL;  /* CP-011: close the state machine */
     }
     Py_RETURN_NONE;
 }

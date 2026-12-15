@@ -2,6 +2,7 @@
 #include "anp_exception.h"
 #include "anp_cursor.h"
 #include "anp_number_as.h"
+#include "anp_session_pool.h"
 #include "structmember.h"
 
 PyObject* anpNewConnection(PyTypeObject* type, PyObject* args, PyObject* keywordArgs)
@@ -78,6 +79,8 @@ static void anpFreeConnection(AnpConnection *conn)
         }
         conn->hConn = NULL;
     }
+    anpSessionPoolUntrackConnection((PyObject*)conn);
+    Py_CLEAR(conn->pool);
     Py_CLEAR(conn->username);
     Py_CLEAR(conn->dsn);
     Py_TYPE(conn)->tp_free((PyObject*) conn);
@@ -108,7 +111,9 @@ static PyObject* anpReprConnection(AnpConnection* connection)
     }
     
     PyObject* format = PyUnicode_FromString("%s.%s to %s@%s");
-    PyObject* result = PyUnicode_Format(format, PyTuple_Pack(4, module, name, connection->username, connection->dsn));
+    PyObject* user = connection->username ? connection->username : Py_None;
+    PyObject* dsn = connection->dsn ? connection->dsn : Py_None;
+    PyObject* result = PyUnicode_Format(format, PyTuple_Pack(4, module, name, user, dsn));
 
     Py_DECREF(module);
     Py_DECREF(name);
@@ -211,6 +216,12 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
     const char *dsn = PyUnicode_AsUTF8(conn->dsn);
     const char *user = PyUnicode_AsUTF8(conn->username);
     const char *password = PyUnicode_AsUTF8(passwordObj);
+    /* CP-005: reject a non-str dsn/user/password (PyUnicode_AsUTF8 returned NULL
+     * with a TypeError pending) instead of calling strlen(NULL). */
+    if (!dsn || !user || !password) {
+        Py_XDECREF(passwordObj);
+        return -1;
+    }
 
     // NATIVE-003 positive bound: reject oversized params before yapiConnect's int16 narrowing.
     size_t dsnLen = strlen(dsn);
@@ -263,9 +274,18 @@ static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
             }
         }
         if (conn->hConnPool != NULL) {
+            YapiResult giveBackResult;
             Py_BEGIN_ALLOW_THREADS
-            yapiConnectionGiveBack(conn->hConn);
+            giveBackResult = yapiConnectionGiveBack(conn->hConn);
             Py_END_ALLOW_THREADS
+            if (giveBackResult != YAPI_SUCCESS) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "connection give-back failed (error code %d)", (int)giveBackResult);
+                anpSessionPoolUntrackConnection((PyObject*)conn);
+                conn->hConn = NULL;  /* CP-012: invalidated; never give back twice */
+                return anpRaiseExceptionFromString(anpDatabaseErrorException, msg);
+            }
         } else {
             Py_BEGIN_ALLOW_THREADS
             yapiDisconnect(conn->hConn);
@@ -273,6 +293,7 @@ static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
         }
         conn->hConn = NULL;
     }
+    anpSessionPoolUntrackConnection((PyObject*)conn);
     Py_RETURN_NONE;
 }
 
@@ -280,7 +301,7 @@ static PyObject *anpConnectionCommit(AnpConnection *conn, PyObject *args)
 {
     YapiResult ret;
     if (!anpConnectionIsConnected(conn)) {
-        return anpRaiseAndReturnNullException();
+        return NULL;  /* CP-013: keep the InterfaceError from IsConnected */
     }
     if (conn->autocommit) {
         return anpRaiseExceptionFromString(anpNotSupportedException, "Cannot commit when autocommit is enabled.");
@@ -299,7 +320,7 @@ static PyObject *anpConnectionRollback(AnpConnection *conn, PyObject *args)
 {
     YapiResult ret;
     if (!anpConnectionIsConnected(conn)) {
-        return anpRaiseAndReturnNullException();
+        return NULL;  /* CP-013: keep the InterfaceError from IsConnected */
     }
     if (conn->autocommit) {
         return anpRaiseExceptionFromString(anpNotSupportedException, "Cannot rollback when autocommit is enabled.");
@@ -355,6 +376,9 @@ bool anpConnectionIsConnected(AnpConnection *conn)
 
 static PyObject *anpGetAutoCommit(AnpConnection *conn, void *unused)
 {
+    if (!anpConnectionIsConnected(conn)) {
+        return NULL;  /* CP-004 */
+    }
     int32_t len;
     if (yapiGetConnAttr(conn->hConn, YAPI_ATTR_AUTOCOMMIT, &conn->autocommit, sizeof(conn->autocommit), &len) !=
         YAPI_SUCCESS) {
@@ -371,13 +395,15 @@ static PyObject *anpGetAutoCommit(AnpConnection *conn, void *unused)
 
 static int anpSetAutoCommit(AnpConnection *conn, PyObject *value, void *closure)
 {
+    if (!anpConnectionIsConnected(conn)) {
+        return -1;  /* CP-004 */
+    }
     if (!PyBool_Check(value)) {
         PyErr_SetString(PyExc_TypeError,
                         "The autocommit attribute value must be a bool");
         return -1;
     }
     conn->autocommit =  (value == Py_True);
-    Py_INCREF(value);
     int32_t aCommit = conn->autocommit;
     if (yapiSetConnAttr(conn->hConn, YAPI_ATTR_AUTOCOMMIT, &aCommit, sizeof(aCommit)) != YAPI_SUCCESS) {
         return anpRaiseAndReturnIntException();

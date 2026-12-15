@@ -13,6 +13,9 @@ typedef struct {
     YapiConnectPool *hConnPool;
     PyObject *username;
     PyObject *dsn;
+    /* CP-002: strong reference to the owning SessionPool so its Python object
+     * outlives outstanding acquired connections (released on free). */
+    PyObject *pool;
 
     bool autocommit;
     bool closeWithRollback;

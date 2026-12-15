@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import threading
 
 import test_base
@@ -156,6 +159,95 @@ class TestCase(test_base.TestBaseCase):
         for t in threads:
             t.join()
         pool.close()
+
+    # ---- CP-001/002/011 session-pool state machine (crash guards) ----
+    def _run_pool_subprocess(self, code, timeout=30):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import yaspy\n"
+            "DSN=sys.argv[2]; U=sys.argv[3]; P=sys.argv[4]\n"
+            "exec(sys.argv[5])\n"
+            "print('OK')\n"
+        )
+        try:
+            r = subprocess.run(
+                [sys.executable, "-c", script, root, self.getDsn(), self.user, self.passwd, code],
+                timeout=timeout, capture_output=True, text=True, env=os.environ.copy(),
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("subprocess timed out (crash/dead-loop regression)")
+        return r
+
+    def test_cp001_release_after_close_no_crash(self):
+        """CP-001: pool.close() then release() (or del conn) must not double-free."""
+        code = (
+            "p = yaspy.SessionPool(dsn=DSN, user=U, password=P, min=1, max=2, increment=0)\n"
+            "c = p.acquire()\n"
+            "p.close()\n"
+            "try:\n"
+            "    p.release(c)\n"
+            "except yaspy.InterfaceError:\n"
+            "    pass\n"
+            "del c\n"
+        )
+        r = self._run_pool_subprocess(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_cp002_query_after_close_no_crash(self):
+        """CP-002: pool.close() then using a borrowed connection must not UAF."""
+        code = (
+            "p = yaspy.SessionPool(dsn=DSN, user=U, password=P, min=1, max=2, increment=0)\n"
+            "c = p.acquire()\n"
+            "p.close()\n"
+            "try:\n"
+            "    cur = c.cursor(); cur.execute('select 1 from dual'); cur.fetchone()\n"
+            "except yaspy.InterfaceError:\n"
+            "    pass\n"
+        )
+        r = self._run_pool_subprocess(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_cp011_close_state_machine(self):
+        """CP-011: after close, acquire() and a second close() must be rejected."""
+        pool = yaspy.SessionPool(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        pool.close()
+        self.assertRaises(yaspy.InterfaceError, pool.acquire)
+        self.assertRaises(yaspy.InterfaceError, pool.close)
+
+
+    def test_cp006_long_param_rejected(self):
+        """CP-006: oversized dsn/user/password must be rejected (ProgrammingError)
+        before creating the pool."""
+        for field in ("dsn", "user", "password"):
+            kw = dict(dsn=self.getDsn(), user=self.user, password=self.passwd)
+            kw[field] = "x" * 40000
+            with self.assertRaises(yaspy.ProgrammingError):
+                yaspy.SessionPool(**kw)
+
+    def test_cp009_reinit_rejected(self):
+        """CP-009: repeated __init__ on a pool must raise InterfaceError."""
+        pool = yaspy.SessionPool(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            with self.assertRaises(yaspy.InterfaceError):
+                pool.__init__(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        finally:
+            pool.close()
+
+    def test_cp010_cross_pool_release_rejected(self):
+        """CP-010: releasing a connection into a different pool must raise InterfaceError."""
+        p1 = yaspy.SessionPool(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        p2 = yaspy.SessionPool(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            c = p1.acquire()
+            try:
+                with self.assertRaises(yaspy.InterfaceError):
+                    p2.release(c)
+            finally:
+                p1.release(c)
+        finally:
+            p1.close(); p2.close()
 
 
 if __name__ == "__main__":

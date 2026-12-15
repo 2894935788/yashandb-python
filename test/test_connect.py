@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import unittest
 import yaspy
 import test_base
@@ -144,6 +147,68 @@ class TestCase(test_base.TestBaseCase):
             self.assertEqual(1, self._count_rollback_rows(table))
         finally:
             self._drop_rollback_table(table)
+
+    # ---- CP-003/004/005/013 connection crash guards ----
+    def _run_connect_subprocess(self, code, timeout=30):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import yaspy\n"
+            "DSN=sys.argv[2]; U=sys.argv[3]; P=sys.argv[4]\n"
+            "exec(sys.argv[5])\n"
+            "print('OK')\n"
+        )
+        try:
+            r = subprocess.run(
+                [sys.executable, "-c", script, root, self.getDsn(), self.user, self.passwd, code],
+                timeout=timeout, capture_output=True, text=True, env=os.environ.copy(),
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("subprocess timed out (crash regression)")
+        return r
+
+    def test_cp003_repr_pooled_connection_readable(self):
+        """CP-003: repr of a pooled connection must be readable, not crash."""
+        code = (
+            "p = yaspy.SessionPool(dsn=DSN, user=U, password=P)\n"
+            "c = p.acquire()\n"
+            "assert isinstance(repr(c), str) and 'Connection' in repr(c)\n"
+            "p.release(c); p.close()\n"
+        )
+        r = self._run_connect_subprocess(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_cp004_autocommit_after_close_raises(self):
+        """CP-004: reading/writing autocommit after close must raise InterfaceError."""
+        code = (
+            "c = yaspy.connect(dsn=DSN, user=U, password=P)\n"
+            "c.close()\n"
+            "try: _ = c.autocommit; raise AssertionError('get did not raise')\n"
+            "except yaspy.InterfaceError: pass\n"
+            "try: c.autocommit = True; raise AssertionError('set did not raise')\n"
+            "except yaspy.InterfaceError: pass\n"
+        )
+        r = self._run_connect_subprocess(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_cp005_non_str_dsn_raises(self):
+        """CP-005: a non-str dsn must raise TypeError, not crash."""
+        code = (
+            "try: yaspy.connect(123, user=U, password=P); raise AssertionError('no raise')\n"
+            "except TypeError: pass\n"
+        )
+        r = self._run_connect_subprocess(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_cp013_commit_rollback_after_close(self):
+        """CP-013: commit/rollback after close raise InterfaceError (not empty)."""
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        conn.close()
+        for op in (conn.commit, conn.rollback):
+            with self.assertRaises(yaspy.InterfaceError):
+                op()
+
   
 if __name__ == '__main__':
     test_base.run_test_cases()
