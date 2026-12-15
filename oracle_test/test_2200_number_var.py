@@ -366,7 +366,11 @@ class TestCase(test_env.BaseTestCase):
                            invalid_err, no_rep_err, no_rep_err, invalid_err,
                            invalid_err, invalid_err]
         for in_value, error in zip(in_values, expected_errors):
-            self.cursor.execute("select :1 from dual", (in_value,))
+            # 上游缺陷还原：该循环原无任何断言（expected_errors/error 均为死变量），
+            # 仅在 execute 不抛错时通过，与「rejected」语义相反。补回断言：必须
+            # 抛 yaspy.ProgrammingError 且消息匹配 expected_errors 对应项。
+            with self.assertRaisesRegex(yaspy.ProgrammingError, error):
+                self.cursor.execute("select :1 from dual", (in_value,))
 
     def test_2229_return_float_from_division(self):
         "2229 - test that fetching the result of division returns a float"
