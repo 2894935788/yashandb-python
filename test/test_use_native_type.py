@@ -421,7 +421,7 @@ class TestCase(test_base.TestBaseCase):
             self.assertIs(conn.use_native_type, True)
             self.assertRaises(AttributeError, setattr, conn, "use_native_type", False)
 
-    def test_execute_keeps_original_float_binding(self):
+    def test_execute_uses_number_binding_when_native(self):
         with self._connect(use_native_type=True) as conn:
             cursor = conn.cursor()
             table = "t_native_type_execute"
@@ -430,7 +430,10 @@ class TestCase(test_base.TestBaseCase):
                 cursor.execute(f"create table {table}(v varchar(80))")
                 cursor.execute(f"insert into {table} values(?)", (10.0,))
                 cursor.execute(f"select v from {table}")
-                self.assertIn("E", cursor.fetchone()[0].upper())
+                # native=True: execute must match executemany and Oracle (NUMBER
+                # representation), so the text output is '10' with no scientific
+                # notation. Assert exact equality, not merely "no E".
+                self.assertEqual('10', cursor.fetchone()[0])
             finally:
                 cursor.execute(f"drop table if exists {table}")
 

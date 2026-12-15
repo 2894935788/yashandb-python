@@ -780,6 +780,24 @@ static int anpCursorPerformDefine(AnpCursor* cursor, uint32_t numQueryColumns)
             return -1;
         }
 
+        // t133: mark a single bind-parameter readback by column name (":1" ->
+        // true; ":1*1" -> false). anpVarToPython uses this to normalize
+        // NUMBER-as-text only for these, since the descriptor is identical to a
+        // real varchar2(65534) column and the name is the only reliable signal.
+        var->isParamReadback = false;
+        if (queryInfo.name != NULL && queryInfo.name[0] == ':') {
+            const char* p = queryInfo.name + 1;
+            bool namedParam = (*p != '\0');
+            for (; *p != '\0'; p++) {
+                if (!((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') ||
+                      (*p >= 'a' && *p <= 'z') || *p == '_')) {
+                    namedParam = false;
+                    break;
+                }
+            }
+            var->isParamReadback = namedParam;
+        }
+
         // For VECTOR type, set the vector format from column metadata
         if (queryInfo.type == YAPI_TYPE_VECTOR) {
             var->typeData.vectorFormat = (YapiVectorFormat)queryInfo.vector.format;
@@ -937,6 +955,11 @@ static PyObject* yaspyCursorVar(AnpCursor* cursor, PyObject* args, PyObject* key
     }
     VarAssist assist = {.numElements = arraySize, .type = dbType, .size = size, .isArray = false, .bindIn = false};
     AnpVar *var = anpNewVar(cursor, &assist);
+    if (var == NULL) {
+        // VAR-013: anpNewVar returns NULL on failure (e.g. LOB descriptor alloc);
+        // propagate the exception, do not dereference var.
+        return NULL;
+    }
     var->bindDir = YAPI_PARAM_OUTPUT;
     if (dbType == YAPI_TYPE_NCHAR || dbType == YAPI_TYPE_NVARCHAR || dbType == YAPI_TYPE_JSON ||
         dbType == YAPI_TYPE_NUMBER || dbType == YAPI_TYPE_YM_INTERVAL || dbType == YAPI_TYPE_ROWID ||
@@ -1243,6 +1266,7 @@ static PyObject* anpCursorClose(AnpCursor* cursor, PyObject* args)
         cursor->hStmt = NULL;
     }
     cursor->isOpen = false;
+    cursor->rowCount = (uint64_t)-1;  // DB-API: rowcount is -1 after close (unknown)
     Py_RETURN_NONE;
 }
 
@@ -1449,6 +1473,14 @@ static PyObject* anpCursorExecuteMany(AnpCursor* cursor, PyObject* args, PyObjec
 
     if (!anpCursorIsOpen(cursor)) {
         return NULL;
+    }
+
+    if (PyList_GET_SIZE(execArgs) == 0) {
+        /* VAR-018: empty parameter sequence is a legal no-op (match Oracle).
+         * Note executemany(sql, [[]]) still has one row and follows the
+         * normal path. */
+        cursor->rowCount = 0;
+        Py_RETURN_NONE;
     }
 
     if (anpCursorValidateBatchBindTypes(execArgs) < 0) {
@@ -1701,7 +1733,7 @@ static PyMethodDef anpMethods[] = {
 
 static PyMemberDef anpMembers[] = {
         {"arraysize", T_UINT,      offsetof(AnpCursor, arraySize), 0},
-        {"rowcount",  T_ULONGLONG, offsetof(AnpCursor, rowCount), READONLY},
+        {"rowcount",  T_LONGLONG, offsetof(AnpCursor, rowCount), READONLY},
         {NULL}
 };
 

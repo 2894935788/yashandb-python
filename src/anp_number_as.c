@@ -191,6 +191,54 @@ static PyObject *anpConvertNumberTextToInt(const char *text)
     return result;
 }
 
+/* Purpose: shorten the padded text of a NUMBER returned for a bound parameter
+ * readback (`select :1 from dual`), e.g.
+ * "9.999999999999990000000000000000000E+125" -> "9.99999999999999E+125".
+ * Readback only; number_as='str' on real NUMBER columns is a raw pass-through. */
+PyObject* anpNormalizeNumberText(const char* text)
+{
+    size_t len = strlen(text);
+    char* buf = (char*)PyMem_Malloc(len + 1);
+    if (buf == NULL) {
+        return PyErr_NoMemory();
+    }
+    memcpy(buf, text, len + 1);
+
+    char* e = strpbrk(buf, "eE");
+    char* mantEnd = e ? e : buf + len;
+    char* dot = memchr(buf, '.', (size_t)(mantEnd - buf));
+
+    if (dot != NULL) {
+        char* p = mantEnd - 1;
+        while (p > dot && *p == '0') {
+            p--;
+        }
+        if (p == dot) {
+            char* keepEnd = dot;
+            if (dot == buf || (dot == buf + 1 && (buf[0] == '-' || buf[0] == '+'))) {
+                buf[0] = '0';   /* ".0" / "-.0" -> "0" */
+                keepEnd = buf + 1;
+            }
+            if (e) {
+                memmove(keepEnd, e, strlen(e) + 1);
+            } else {
+                *keepEnd = '\0';
+            }
+        } else {
+            char* keepEnd = p + 1;
+            if (e) {
+                memmove(keepEnd, e, strlen(e) + 1);
+            } else {
+                *keepEnd = '\0';
+            }
+        }
+    }
+
+    PyObject* result = PyUnicode_FromString(buf);
+    PyMem_Free(buf);
+    return result;
+}
+
 PyObject *anpConvertNumberText(AnpNumberAs mode, const char *text)
 {
     if (text == NULL) {

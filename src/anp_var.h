@@ -22,6 +22,10 @@ typedef struct StAnpVar {
     YapiType   transType;
     YapiParamDirection bindDir;
     bool isLobTemporary;
+    // t133: fetch columns that are a single bind-parameter readback
+    // (column name ":1" -> name starts with ':' followed only by [A-Za-z0-9_]).
+    // Used to gate NUMBER-as-text normalization without touching real columns.
+    bool isParamReadback;
     // Union for type-specific data
     union {
         YapiVectorFormat vectorFormat;  // For VECTOR type

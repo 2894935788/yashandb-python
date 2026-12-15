@@ -211,8 +211,23 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
     const char *dsn = PyUnicode_AsUTF8(conn->dsn);
     const char *user = PyUnicode_AsUTF8(conn->username);
     const char *password = PyUnicode_AsUTF8(passwordObj);
+
+    // NATIVE-003 positive bound: reject oversized params before yapiConnect's int16 narrowing.
+    size_t dsnLen = strlen(dsn);
+    size_t userLen = strlen(user);
+    size_t passwordLen = strlen(password);
+    if (dsnLen > INT16_MAX || userLen > INT16_MAX || passwordLen > INT16_MAX) {
+        const char* field = (dsnLen > INT16_MAX) ? "dsn" : ((userLen > INT16_MAX) ? "user" : "password");
+        size_t over = (dsnLen > INT16_MAX) ? dsnLen : ((userLen > INT16_MAX) ? userLen : passwordLen);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s length %zu exceeds the limit 32767", field, over);
+        anpRaiseExceptionFromString(anpProgrammingErrorException, msg);
+        Py_XDECREF(passwordObj);
+        return -1;
+    }
+
     Py_BEGIN_ALLOW_THREADS
-        res = yapiConnect(anpEnv, dsn, strlen(dsn), user, strlen(user), password, strlen(password), &conn->hConn);
+        res = yapiConnect(anpEnv, dsn, dsnLen, user, userLen, password, passwordLen, &conn->hConn);
     Py_END_ALLOW_THREADS
 
     Py_XDECREF(passwordObj);
