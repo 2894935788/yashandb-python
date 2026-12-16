@@ -394,7 +394,7 @@ class TestCase(test_base.TestBaseCase):
                 d[idx]
 
     def test_fetch001_nclob_precision_scale_none(self):
-        """R2 (t160): precision/scale are server passthrough (not forced None).
+        """FETCH-001: NCLOB column passthrough - precision is None, scale == 127.
 
         Uses a real table column: expressions and columns get different
         descriptors from the server, and only the column form matches the

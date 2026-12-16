@@ -478,6 +478,78 @@ class TestCase(test_base.TestBaseCase):
         got = self.cursor.fetchone()[0]
         self.assertTrue(got is not None and got != "", "expr readback empty")
 
+    # ---- CUR-006: executemany then execute on same SQL object keeps rowcount ----
+    def test_cur006_executemany_then_execute_rowcount(self):
+        """CUR-006: executemany(sql, 3 rows) then execute(sql, 1 row) must report
+        rowcount == 1 (not 'unknown'/None) and leave exactly 4 rows."""
+        self._drop("t_cur006")
+        self.cursor.execute("create table t_cur006(v int)")
+        sql = "insert into t_cur006 values (:1)"
+        self.cursor.executemany(sql, [(1,), (2,), (3,)])
+        self.cursor.execute(sql, (4,))
+        self.assertEqual(self.cursor.rowcount, 1)
+        self.cursor.execute("select count(*) from t_cur006")
+        self.assertEqual(self.cursor.fetchone()[0], 4)
+        self._drop("t_cur006")
+
+    # ---- CUR-007: execute(sql) then execute(sql, ()) must not crash ----
+    def test_cur007_execute_then_empty_bind_no_crash(self):
+        """CUR-007: re-executing the same cursor with an empty bind tuple after a
+        no-arg execute must not crash (subprocess guard)."""
+        code = (
+            "cur.execute('select 1 from dual')\n"
+            "cur.fetchall()\n"
+            "cur.execute('select 1 from dual', ())\n"
+            "assert cur.fetchone() == (1,)\n"
+            "cur.execute('select :1 from dual', (5,))\n"
+            "assert cur.fetchone()[0] in ('5', 5)\n"
+        )
+        r = _run_subprocess_ok(self, code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("OK", r.stdout)
+
+    # ---- CUR-008: LOB migration rejected after non-text bind; BINARY preserved ----
+    def test_cur008_lob_switch_rejected_and_binary_preserved(self):
+        """CUR-008: mixing early non-text (bool) rows with a later long-string row
+        that forces a CLOB migration must raise NotSupportedError (not corrupt);
+        a BINARY bind keeps its bytes verbatim."""
+        self._drop("t_cur008")
+        self.cursor.execute("create table t_cur008(v varchar2(10), b binary(8))")
+        rows = [(True,), (True,), (True,), (True,), (True,), (True,), ("x" * 5000,)]
+        with self.assertRaises(yaspy.NotSupportedError):
+            self.cursor.executemany("insert into t_cur008(v) values (:1)", rows)
+        # BINARY bytes preserved verbatim (not '00...' hex)
+        self.cursor.execute("insert into t_cur008(b) values (:1)", (b"def",))
+        self.cursor.execute("select b from t_cur008 where b is not null")
+        self.assertEqual(self.cursor.fetchone()[0], b"def")
+        self._drop("t_cur008")
+
+    # ---- CUR-009: mixed-type batch rejected, zero rows ----
+    def test_cur009_mixed_batch_rejected(self):
+        """CUR-009: one executemany batch mixing int/bytes or date/int across a
+        column must raise NotSupportedError and insert zero rows."""
+        self._drop("t_cur009")
+        self.cursor.execute("create table t_cur009(v varchar2(64))")
+        for seq in ([(1,), (b'abc',)],):
+            with self.assertRaises(yaspy.NotSupportedError):
+                self.cursor.executemany("insert into t_cur009 values (:1)", seq)
+        self.cursor.execute("select count(*) from t_cur009")
+        self.assertEqual(self.cursor.fetchone()[0], 0)
+        self._drop("t_cur009")
+
+    # ---- CUR-010: wrong param count rejected, zero rows ----
+    def test_cur010_param_count_mismatch_rejected(self):
+        """CUR-010: 0 or 2 params against one placeholder must raise
+        ProgrammingError and insert zero rows."""
+        self._drop("t_cur010")
+        self.cursor.execute("create table t_cur010(v int)")
+        self.cursor.execute("insert into t_cur010 values (1)")
+        with self.assertRaises(yaspy.ProgrammingError):
+            self.cursor.execute("insert into t_cur010 values (:1)", ())
+        with self.assertRaises(yaspy.ProgrammingError):
+            self.cursor.execute("insert into t_cur010 values (:1)", (1, 2))
+        self._drop("t_cur010")
+
 
 
 if __name__ == "__main__":

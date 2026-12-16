@@ -1,3 +1,4 @@
+import gc
 import os
 import subprocess
 import sys
@@ -230,6 +231,36 @@ class TestCase(test_base.TestBaseCase):
                 cur.__init__(conn)
         finally:
             conn.close()
+
+    def test_leak002_repr_connection_no_leak(self):
+        """LEAK-002: 20000 repr(connection) must not accumulate Python heap blocks."""
+        conn = yaspy.connect(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            gc.collect()
+            before = sys.getallocatedblocks()
+            for _ in range(20000):
+                repr(conn)
+            gc.collect()
+            delta = sys.getallocatedblocks() - before
+            self.assertLess(delta, 100, "repr(connection) leaked %d blocks" % delta)
+        finally:
+            conn.close()
+
+    def test_leak001_partial_rejected_connect_no_leak(self):
+        """LEAK-001 (partial, env part): 200 rejected connects (oversized dsn)
+        must not accumulate heap blocks / handles."""
+        dsn = "x" * 40000
+        gc.collect()
+        before = sys.getallocatedblocks()
+        for _ in range(200):
+            try:
+                yaspy.connect(dsn=dsn, user=self.user, password=self.passwd)
+            except yaspy.ProgrammingError:
+                pass
+        gc.collect()
+        delta = sys.getallocatedblocks() - before
+        self.assertLess(delta, 200, "rejected connect leaked %d blocks" % delta)
+
 
   
 if __name__ == '__main__':
