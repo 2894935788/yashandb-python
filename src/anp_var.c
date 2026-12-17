@@ -961,8 +961,8 @@ int adjustAnpVarBuffSize(AnpVar* var, uint32_t elementSize)
 {
     if (var->size < elementSize) {
         size_t relocSize = (size_t)elementSize*var->elements;
-        if (relocSize < var->bufferSize*2) {
-            relocSize = (size_t)(var->bufferSize*2);
+        if (relocSize < (size_t)var->bufferSize * 2) {
+            relocSize = (size_t)var->bufferSize * 2;  /* F-6: cast before multiply to avoid uint32 wrap */
         }
 
         /* OOM-004: use a temp so a failed realloc keeps var->data intact. */
@@ -1337,9 +1337,17 @@ int anpVarSetValue(YapiConnect* hConn, AnpVar* var, uint32_t arrayPos, PyObject*
     }
 
     if (PyBool_Check(value)) {
-        int32_t* iv = (int32_t*)var->data;
-                iv[arrayPos] = PyObject_IsTrue(value) ? 1 : 0;
-                var->indicator[arrayPos] = (int32_t)sizeof(int32_t);
+        /* F-1/VAR-029: explicit BOOL vars use var->size == 1 (getDefaultTypeSize);
+         * writing int32 here overflowed arraysize slots. Write per var->size:
+         * int8 when narrower than int32, else int32. */
+        char* slot = (char*)var->data + arrayPos * var->size;
+        if (var->size < sizeof(int32_t)) {
+            *(int8_t*)slot = (int8_t)(PyObject_IsTrue(value) ? 1 : 0);
+            var->indicator[arrayPos] = (int32_t)sizeof(int8_t);
+        } else {
+            *(int32_t*)slot = (PyObject_IsTrue(value) ? 1 : 0);
+            var->indicator[arrayPos] = (int32_t)sizeof(int32_t);
+        }
         return 0;
     }
 

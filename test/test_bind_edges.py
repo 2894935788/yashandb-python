@@ -550,6 +550,34 @@ class TestCase(test_base.TestBaseCase):
             self.cursor.execute("insert into t_cur010 values (:1)", (1, 2))
         self._drop("t_cur010")
 
+    # ---- VAR-029 (F-1): explicit BOOL var no heap overflow ----
+    def test_var029_bool_var_arraysize_no_overflow(self):
+        """VAR-029: writing the last slot of an explicit BOOL var (size 1) must
+        not write 4-byte int32 (subprocess guard)."""
+        code = (
+            "v = cur.var(yaspy.BOOL, arraysize=1000)\n"
+            "for i in range(1000):\n"
+            "    v.setvalue(True, i)\n"
+            "v.setvalue(False, 999)\n"
+        )
+        r = _run_subprocess_ok(self, code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("OK", r.stdout)
+
+    # ---- CUR-011 (F-4): date-bound rows cannot migrate to LOB ----
+    def test_cur011_date_bound_row_lob_migration_rejected(self):
+        """CUR-011: DATE already-bound rows must not silently migrate to a LOB;
+        a following long-string row raises NotSupportedError / DatabaseError."""
+        import datetime
+        self._drop("t_cur011")
+        self.cursor.execute("create table t_cur011(v varchar2(100))")
+        with self.assertRaises((yaspy.NotSupportedError, yaspy.DatabaseError)):
+            self.cursor.executemany(
+                "insert into t_cur011(v) values (:1)",
+                [(datetime.date(2024, 1, 1),), ("x" * 5000,)],
+            )
+        self._drop("t_cur011")
+
 
 
 if __name__ == "__main__":

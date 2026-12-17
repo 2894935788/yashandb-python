@@ -526,15 +526,15 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
                 // The old code assumed text layout for everything and took the
                 // terminator flag from the NEW type, causing OOB reads (bool/x)
                 // and step drift (binary /* -> "\0xx").
+                /* F-4/CUR-011: only UTF-8 packed text is '\0' terminated. NCHAR/NVARCHAR are
+                 * UTF-16LE packed (no terminator) and migrate byte-for-byte via
+                 * indicator; DATE/TIME/INTERVAL are fixed-slot and cannot migrate. */
                 bool oldIsText = (oldVar->dbType == YAPI_TYPE_CHAR || oldVar->dbType == YAPI_TYPE_VARCHAR ||
-                                  oldVar->dbType == YAPI_TYPE_NCHAR || oldVar->dbType == YAPI_TYPE_NVARCHAR ||
-                                  oldVar->dbType == YAPI_TYPE_ROWID || oldVar->dbType == YAPI_TYPE_BIT ||
-                                  oldVar->dbType == YAPI_TYPE_YM_INTERVAL || oldVar->dbType == YAPI_TYPE_DS_INTERVAL ||
-                                  oldVar->dbType == YAPI_TYPE_SHORTTIME || oldVar->dbType == YAPI_TYPE_DATE ||
-                                  oldVar->dbType == YAPI_TYPE_TIMESTAMP);
+                                  oldVar->dbType == YAPI_TYPE_ROWID || oldVar->dbType == YAPI_TYPE_BIT);
+                bool oldIsNationalText = (oldVar->dbType == YAPI_TYPE_NCHAR || oldVar->dbType == YAPI_TYPE_NVARCHAR);
                 bool oldIsBinary = (oldVar->dbType == YAPI_TYPE_BINARY);
-                if (oldIsText || oldIsBinary) {
-                    bool srcHasTerm = oldIsText;
+                if (oldIsText || oldIsBinary || oldIsNationalText) {
+                    bool srcHasTerm = oldIsText;  // only UTF-8 text; NCHAR/NVARCHAR and BINARY are raw
                     uint32_t srcOff = 0;
                     for (uint32_t j = 0; j < arrayPos; j++) {
                         int32_t len = oldVar->indicator[j];
@@ -553,9 +553,9 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
                         }
                     }
                 } else {
-                    // Fixed-slot numeric/bool rows: their packed-value form is
-                    // non-text, and writing them into a LOB would corrupt (or
-                    // crash) the write. Fail fast rather than silently damage.
+                    // Fixed-slot numeric/bool/date/time/interval rows: their
+                    // packed-value form is non-text, and writing them into a LOB
+                    // would corrupt (or crash) the write. Fail fast.
                     anpRaiseExceptionFromString(anpNotSupportedException,
                         "cannot switch to LOB after binding non-text values");
                     Py_CLEAR(*newVar);
@@ -1305,7 +1305,7 @@ static PyObject* anpCursorExecuteInner(AnpCursor* cursor, PyObject* args, PyObje
     {
         uint32_t paramSetSize = 1;
         if (yapiSetStmtAttr(cursor->hStmt, YAPI_ATTR_PARAMSET_SIZE, &paramSetSize, sizeof(uint32_t)) != YAPI_SUCCESS) {
-            return NULL;
+            return anpRaiseAndReturnNullException();  /* F-3: not a bare NULL */
         }
     }
 
@@ -1358,6 +1358,18 @@ static PyObject* anpCursorClose(AnpCursor* cursor, PyObject* args)
     if (!anpCursorIsOpen(cursor)) {
         return NULL;
     }
+    /* F-2/GIL-004: reject a concurrent close while execute is in flight, and
+     * serialize the hStmt release with the connection lock so it never frees a
+     * statement that an execute (inside its no-GIL window) is still using. */
+    if (cursor->busy) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor is executing");
+        return NULL;
+    }
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(cursor->connection->lock, 1);
+        Py_END_ALLOW_THREADS
+    }
 
     anpConnectionUnregisterCursor(cursor->connection, cursor);
     if (cursor->hStmt != NULL) {
@@ -1366,6 +1378,10 @@ static PyObject* anpCursorClose(AnpCursor* cursor, PyObject* args)
     }
     cursor->isOpen = false;
     cursor->rowCount = (uint64_t)-1;  // DB-API: rowcount is -1 after close (unknown)
+
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        PyThread_release_lock(cursor->connection->lock);
+    }
     Py_RETURN_NONE;
 }
 
@@ -1638,7 +1654,7 @@ static PyObject* anpCursorExecuteManyInner(AnpCursor* cursor, PyObject* args, Py
     }
 
     if (yapiSetStmtAttr(cursor->hStmt, YAPI_ATTR_PARAMSET_SIZE, &paramRowCnt, sizeof(uint32_t)) != YAPI_SUCCESS) {
-        return NULL;
+        return anpRaiseAndReturnNullException();  /* F-3 */
     }
 
     if (anpCursorPerformBind(cursor) != YAPI_SUCCESS) {

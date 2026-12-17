@@ -84,6 +84,30 @@ class TestCase(test_base.TestBaseCase):
         r = self._run_subprocess(code)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_gil004_cursor_close_vs_execute_no_crash(self):
+        """GIL-004: closing a cursor while it is executing must not UAF; the fix
+        makes close observe the busy cursor (InterfaceError) instead of racing."""
+        code = (
+            "import threading, time\n"
+            "c = yaspy.connect(dsn=DSN, user=U, password=P)\n"
+            "cur = c.cursor()\n"
+            "saw_ie = []\n"
+            "def do_exec():\n"
+            "    try:\n"
+            "        cur.execute('select count(*) from all_objects a, all_objects b, all_objects c')\n"
+            "    except Exception: pass\n"
+            "def do_close():\n"
+            "    try: cur.close()\n"
+            "    except yaspy.InterfaceError: saw_ie.append(1)\n"
+            "x = threading.Thread(target=do_exec); y = threading.Thread(target=do_close)\n"
+            "x.start(); time.sleep(0.02); y.start()\n"
+            "x.join(timeout=20); y.join(timeout=20)\n"
+            "assert saw_ie, 'close did not observe busy cursor'\n"
+            "c.close()\n"
+        )
+        r = self._run_subprocess(code, timeout=40)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     test_base.run_test_cases()
