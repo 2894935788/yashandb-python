@@ -1,3 +1,4 @@
+import gc
 import os
 import subprocess
 import sys
@@ -248,6 +249,26 @@ class TestCase(test_base.TestBaseCase):
                 p1.release(c)
         finally:
             p1.close(); p2.close()
+
+
+    def test_cp008_pool_repr_no_leak(self):
+        """CP-008: repeated repr(pool) must not accumulate Python heap blocks.
+
+        Pre-fix every repr() leaked the format string and the packed tuple
+        (measured +5000 blocks over 5000 calls, RSS +1.07 MB). Mirrors
+        LEAK-002 for the connection repr.
+        """
+        pool = yaspy.SessionPool(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        try:
+            gc.collect()
+            before = sys.getallocatedblocks()
+            for _ in range(20000):
+                repr(pool)
+            gc.collect()
+            delta = sys.getallocatedblocks() - before
+            self.assertLess(delta, 100, "repr(pool) leaked %d blocks" % delta)
+        finally:
+            pool.close()
 
 
 if __name__ == "__main__":
