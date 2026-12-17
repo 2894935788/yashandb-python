@@ -32,7 +32,7 @@ class TestCase(test_base.TestBaseCase):
     def test_conn_srv_fail(self):
         self.assertRaises(yaspy.DatabaseError, yaspy.connect, "127.0.0.1:1600", self.user, self.passwd)
 
-    def test_exception_on_close(self):
+    def test_connection_default_autocommit_false(self):
         conn = yaspy.connect(user=self.usr, password=self.pwd, dsn=self.getDsn())
         self.assertFalse(conn.autocommit)
 

@@ -415,6 +415,20 @@ class TestCase(test_base.TestBaseCase):
         self.assertEqual(d[1].scale, 2)
         cur.execute(self.dropTable("qc_fetch001"))
 
+    def test_fetch001_interval_timestamp_precision_scale(self):
+        """FETCH-001: INTERVAL passthrough precision=2/scale=6; TIMESTAMP 6/None
+        (contract previously only covered by oracle_test)."""
+        cur = self.connection.cursor()
+        cur.execute(self.dropTable("qc_fetch_iv"))
+        cur.execute(self.createTable("qc_fetch_iv", "iv interval day to second, ts timestamp"))
+        cur.execute("select iv, ts from qc_fetch_iv")
+        d = cur.description
+        self.assertEqual(d[0].precision, 2)
+        self.assertEqual(d[0].scale, 6)
+        self.assertEqual(d[1].precision, 6)
+        self.assertIsNone(d[1].scale)
+        cur.execute(self.dropTable("qc_fetch_iv"))
+
 
 if __name__ == "__main__":
     test_base.run_test_cases()

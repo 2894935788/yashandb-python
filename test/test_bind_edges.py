@@ -81,8 +81,9 @@ class TestCase(test_base.TestBaseCase):
         self.cursor.execute("delete from qc_json_leak")
         gc.collect()
         delta = sys.getallocatedblocks() - before
-        # fix keeps growth tiny; the pre-fix leak was ~2 blocks per bind
-        self.assertLess(delta, 1500, "suspected per-row leak: delta=%d" % delta)
+        # fix keeps growth near zero; pre-fix leaked ~2 blocks per bind.
+        # measured via gc.collect() + sys.getallocatedblocks() around 2000 binds.
+        self.assertLess(delta, 400, "suspected per-row leak: delta=%d" % delta)
 
     # ---- VAR-005: CLOB var setvalue -> execute -> getvalue must not crash ----
     def test_var005_clob_setvalue_execute_getvalue(self):
@@ -94,7 +95,7 @@ class TestCase(test_base.TestBaseCase):
             "v = cur.var(yaspy.CLOB)\n"
             "v.setvalue('hello-clob')\n"
             "cur.execute('insert into qc_clob_uaf values(:1, :2)', (1, v))\n"
-            "assert v.getvalue() in ('hello-clob', b'hello-clob') or 'hello-clob' in str(v.getvalue())\n"
+            "assert v.getvalue() == 'hello-clob', repr(v.getvalue())\n"
         )
         r = _run_subprocess_ok(self, code)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -184,8 +185,7 @@ class TestCase(test_base.TestBaseCase):
         self.cursor.executemany("insert into qc_bool_clob values(:1, :2)", [(2, False)])
         self.cursor.execute("select c1 from qc_bool_clob order by id")
         got = [str(r[0]) for r in self.cursor.fetchall()]
-        self.assertIn("1", got[0])
-        self.assertIn("0", got[1])
+        self.assertEqual(got, ["1", "0"])
 
     # ---- VAR-016: bool -> VARCHAR2 ----
     def test_var016_bool_to_varchar(self):
@@ -468,15 +468,13 @@ class TestCase(test_base.TestBaseCase):
 
     # ---- VAR-027 known tradeoff (conservative boundary) ----
     def test_var027_alias_expr_no_normalize(self):
-        """VAR-027 known tradeoff: select :1 as v (alias) and select :1*1 (expr)
-        are NOT normalized (column name is not bare ':1'). Only assert no error
-        and a non-empty value; this is the intentional conservative boundary."""
+        """VAR-027: alias (:1 as v) and expression (:1*1) readbacks are NOT
+        client-normalized, but the VALUE is still the server's raw text (exact)."""
+        exp = "9.999999999999990000000000000000000E+125"
         self.cursor.execute("select :1 as v from dual", (Decimal("9.99999999999999e+125"),))
-        got = self.cursor.fetchone()[0]
-        self.assertTrue(got is not None and got != "", "alias readback empty")
+        self.assertEqual(self.cursor.fetchone()[0], exp)
         self.cursor.execute("select :1*1 from dual", (Decimal("9.99999999999999e+125"),))
-        got = self.cursor.fetchone()[0]
-        self.assertTrue(got is not None and got != "", "expr readback empty")
+        self.assertEqual(self.cursor.fetchone()[0], exp)
 
     # ---- CUR-006: executemany then execute on same SQL object keeps rowcount ----
     def test_cur006_executemany_then_execute_rowcount(self):

@@ -59,7 +59,12 @@ class TestCase(test_base.TestBaseCase):
     def test_err001_str_error_none_no_crash(self):
         """ERR-001: str(_Error(None, ...)) must raise TypeError, not crash."""
         code = (
+            "raised = False\n"
             "try: str(yaspy._Error(None, 123, 1, 1))\n"
+            "except TypeError: raised = True\n"
+            "assert raised, 'str(_Error(None,...)) did not raise TypeError'\n"
+            "# int message path also raises TypeError (not crash)\n"
+            "try: str(yaspy._Error(123, 123, 1, 1))\n"
             "except TypeError: pass\n"
         )
         r = self._run_subprocess(code)
