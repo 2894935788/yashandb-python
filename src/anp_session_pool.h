@@ -20,6 +20,8 @@ struct AnpSessionPool {
     /* CP-002/CP-011: list of outstanding (acquired, not yet released) connections;
      * invalidated (hConn=NULL) when the pool is closed or freed. */
     PyObject* conns;
+    /* INFRA-001: weakref support (gc cycles + weakref probe). */
+    PyObject* weakreflist;
 };
 
 extern PyTypeObject anchorPyTypeSessionPool;

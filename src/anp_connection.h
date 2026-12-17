@@ -26,6 +26,8 @@ typedef struct {
     /* GIL-002/003: serialize real round-trips on this connection (execute,
      * commit, rollback, close, pool release). */
     PyThread_type_lock lock;
+    /* INFRA-001: weakref support. */
+    PyObject* weakreflist;
 } AnpConnection;
 
 YapiResult anpRegistConnection(PyObject* module);

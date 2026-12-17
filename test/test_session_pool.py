@@ -270,6 +270,19 @@ class TestCase(test_base.TestBaseCase):
         finally:
             pool.close()
 
+    def test_infra001_pool_connection_cycle_collectable(self):
+        """INFRA-001: dropping an acquired connection + its pool must let gc
+        collect both despite the conn->pool/conns reference cycle."""
+        import gc, weakref
+        pool = yaspy.SessionPool(dsn=self.getDsn(), user=self.user, password=self.passwd)
+        conn = pool.acquire()
+        wp = weakref.ref(pool); wc = weakref.ref(conn)
+        del conn, pool
+        gc.collect()
+        self.assertIsNone(wp(), "pool not collected (reference cycle)")
+        self.assertIsNone(wc(), "connection not collected (reference cycle)")
+        self.assertEqual(len(gc.garbage), 0, "obj leaked into gc.garbage")
+
 
 if __name__ == "__main__":
     test_base.run_test_cases()

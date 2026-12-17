@@ -67,8 +67,25 @@ void anpConnectionInvalidateCursors(AnpConnection *conn)
     }
 }
 
+static int anpConnectionTraverse(AnpConnection* conn, visitproc visit, void* arg)
+{
+    Py_VISIT(conn->username);
+    Py_VISIT(conn->dsn);
+    Py_VISIT(conn->pool);
+    return 0;
+}
+
+static int anpConnectionClear(AnpConnection* conn)
+{
+    Py_CLEAR(conn->username);
+    Py_CLEAR(conn->dsn);
+    Py_CLEAR(conn->pool);
+    return 0;
+}
+
 static void anpFreeConnection(AnpConnection *conn)
 {
+    PyObject_GC_UnTrack(conn);  /* INFRA-001: untrack before field access */
     if (conn->hConn != NULL) {
         anpConnectionInvalidateCursors(conn);
         if (conn->closeWithRollback && !conn->autocommit) {
@@ -561,7 +578,10 @@ PyTypeObject anchorPyTypeConnection = {
         .tp_basicsize = sizeof(AnpConnection),
         .tp_dealloc = (destructor) anpFreeConnection,
         .tp_repr = (reprfunc) anpReprConnection,
-        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,  /* INFRA-001 */
+        .tp_traverse = (traverseproc) anpConnectionTraverse,
+        .tp_clear = (inquiry) anpConnectionClear,
+        .tp_weaklistoffset = offsetof(AnpConnection, weakreflist),
         .tp_methods = anpMethods,
         .tp_members = anpMembers,
         .tp_getset = anpCalcMembers,

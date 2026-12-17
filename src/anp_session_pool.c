@@ -21,10 +21,20 @@ void anpSessionPoolUntrackConnection(PyObject* connObj)
     PyErr_Clear();
 }
 
-static void anpSessionPoolFree(AnpSessionPool* pool)
+static int anpSessionPoolTraverse(AnpSessionPool* pool, visitproc visit, void* arg)
 {
-    /* CP-002/CP-011: invalidate outstanding acquired connections so they do not
-     * hold a dangling hConn after the C pool is destroyed. */
+    Py_VISIT(pool->username);
+    Py_VISIT(pool->dsn);
+    Py_VISIT(pool->password);
+    Py_VISIT(pool->conns);
+    return 0;
+}
+
+static int anpSessionPoolClear(AnpSessionPool* pool)
+{
+    /* INFRA-001: break the conn->pool -> pool->conns reference cycle. Invalidate
+     * outstanding acquired connections (hConn=NULL) BEFORE destroying the C pool
+     * so their dealloc never GiveBack into a destroyed pool. */
     if (pool->conns != NULL) {
         Py_ssize_t n = PyList_Size(pool->conns);
         for (Py_ssize_t i = 0; i < n; i++) {
@@ -46,6 +56,13 @@ static void anpSessionPoolFree(AnpSessionPool* pool)
     Py_CLEAR(pool->username);
     Py_CLEAR(pool->password);
     Py_CLEAR(pool->dsn);
+    return 0;
+}
+
+static void anpSessionPoolFree(AnpSessionPool* pool)
+{
+    PyObject_GC_UnTrack(pool);  /* INFRA-001: untrack before field access */
+    anpSessionPoolClear(pool);
     Py_TYPE(pool)->tp_free((PyObject*)pool);
 }
 
@@ -205,8 +222,17 @@ static PyObject *anpConnectionGet(AnpSessionPool *pool, PyObject *args)
     conn->pool = (PyObject*)pool;
     Py_INCREF(pool);
     if (PyList_Append(pool->conns, (PyObject*)conn) < 0) {
-        Py_DECREF(pool);
+        /* INFRA-003: give the connection back + DECREF (keep original exception;
+         * dealloc sees hConn==NULL so it will not GiveBack again). */
         conn->pool = NULL;
+        Py_DECREF(pool);
+        if (conn->hConn != NULL) {
+            Py_BEGIN_ALLOW_THREADS
+            yapiConnectionGiveBack(conn->hConn);
+            Py_END_ALLOW_THREADS
+            conn->hConn = NULL;
+        }
+        Py_DECREF(conn);
         return anpRaiseAndReturnNullException();
     }
     return (PyObject*)conn;
@@ -232,6 +258,14 @@ static PyObject *anpConnectionRelease(AnpSessionPool *pool, PyObject* args, PyOb
         return NULL;
     }
 
+    /* INFRA-004: serialize the rollback/give-back round-trip with conn->lock so
+     * pool.release cannot interleave with an in-flight execute. */
+    if (conn->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(conn->lock, 1);
+        Py_END_ALLOW_THREADS
+    }
+
     /* Same as connection.close: invalidate cursors before GiveBack. */
     anpConnectionInvalidateCursors(conn);
 
@@ -241,6 +275,7 @@ static PyObject *anpConnectionRelease(AnpSessionPool *pool, PyObject* args, PyOb
         rollbackResult = yapiRollback(conn->hConn);
         Py_END_ALLOW_THREADS
         if (rollbackResult != YAPI_SUCCESS) {
+            if (conn->lock != NULL) { PyThread_release_lock(conn->lock); }
             return anpRaiseAndReturnNullException();
         }
     }
@@ -264,6 +299,10 @@ static PyObject *anpConnectionRelease(AnpSessionPool *pool, PyObject* args, PyOb
             }
             PyErr_Clear();
         }
+    }
+
+    if (conn->lock != NULL) {
+        PyThread_release_lock(conn->lock);
     }
 
     if (res != YAPI_SUCCESS) {
@@ -351,7 +390,10 @@ PyTypeObject anchorPyTypeSessionPool = {
         .tp_basicsize = sizeof(AnpSessionPool),
         .tp_dealloc = (destructor) anpSessionPoolFree,
         .tp_repr = (reprfunc) anpSessionPoolRepr,
-        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,  /* INFRA-001 */
+        .tp_traverse = (traverseproc) anpSessionPoolTraverse,
+        .tp_clear = (inquiry) anpSessionPoolClear,
+        .tp_weaklistoffset = offsetof(AnpSessionPool, weakreflist),
         .tp_methods = anpSessionPoolMethods,
         .tp_members = anpSessionPoolMembers,
         .tp_getset = anpSessionPoolCalcMembers,
